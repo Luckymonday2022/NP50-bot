@@ -2,6 +2,8 @@ import streamlit as st
 from datetime import date, datetime
 from nse import NSE
 import pandas as pd
+import math
+from scipy.stats import norm
 
 # ---------- 1. दैनिक सर्किट ब्रेकर ----------
 class TradeCircuitBreaker:
@@ -33,12 +35,20 @@ class TradeCircuitBreaker:
     def record_trade(self):
         self.trade_count += 1
 
-# ---------- 2. स्ट्राइक चयन तर्क (मौका खोजने वाला) ----------
-def select_strike(chain, spot):
-    calls = {int(k): v["ce"] for k, v in chain["chain"].items()
-             if int(k) > spot and v["ce"]["oi"] > 0}
-    puts  = {int(k): v["pe"] for k, v in chain["chain"].items()
-             if int(k) < spot and v["pe"]["oi"] > 0}
+# ---------- 2. Greeks कैलकुलेशन (Delta) ----------
+def calculate_delta(S, K, T, r, sigma, option_type='call'):
+    if T <= 0 or sigma <= 0:
+        return 0.0
+    d1 = (math.log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * math.sqrt(T))
+    if option_type == 'call':
+        return norm.cdf(d1)
+    else:
+        return norm.cdf(d1) - 1.0
+
+# ---------- 3. स्ट्राइक चयन तर्क (OI + Greeks) ----------
+def select_strike(chain, spot, expiry_date):
+    calls = {int(k): v["ce"] for k, v in chain["chain"].items() if int(k) > spot and v["ce"]["oi"] > 0}
+    puts  = {int(k): v["pe"] for k, v in chain["chain"].items() if int(k) < spot and v["pe"]["oi"] > 0}
              
     if not calls or not puts:
         return "डेटा अपर्याप्त है", None
@@ -48,27 +58,45 @@ def select_strike(chain, spot):
     call_dist = call_wall - spot
     put_dist  = spot - put_wall
 
-    # अगर दोनों तरफ का दबाव लगभग बराबर है, तो कोई ट्रेड नहीं
+    # समाप्ति तक का समय (सालों में)
+    today = date.today()
+    days_to_expiry = (expiry_date - today).days
+    T = max(days_to_expiry, 1) / 365.0
+    r = 0.05  # रिस्क-फ्री रेट (5%)
+
+    # अगर बाजार साइडवेज है
     if (call_dist <= put_dist * 1.5) and (put_dist <= call_dist * 1.5):
         return "साइडवेज बाजार | आज कोई स्पष्ट मौका नहीं है", None
         
     # तेजी का मौका
     if call_dist > put_dist * 1.5:
-        candidates = [k for k in calls if k < call_wall]
-        target = max(candidates) if candidates else None
-        if target:
-            return f"तेजी | लक्ष्य Call स्ट्राइक: {target}", calls[target]
-        return "तेजी का संकेत, लेकिन सही स्ट्राइक नहीं मिला", None
+        candidates = sorted([k for k in calls if k < call_wall])
+        for k in candidates:
+            opt = calls[k]
+            iv = opt.get("iv", 0) / 100.0 if opt.get("iv") else 0.15
+            delta = calculate_delta(spot, k, T, r, iv, 'call')
+            ltp = opt.get("ltp", 0)
+            
+            # फ़िल्टर: Delta 0.45 से 0.55 के बीच और LTP > 0
+            if 0.45 <= delta <= 0.55 and ltp > 0:
+                return f"तेजी | लक्ष्य Call स्ट्राइक: {k} (Delta: {delta:.2f})", opt
+        return "तेजी का संकेत, लेकिन सही Greeks वाला विकल्प नहीं मिला", None
         
     # मंदी का मौका
     if put_dist > call_dist * 1.5:
-        candidates = [k for k in puts if k > put_wall]
-        target = min(candidates) if candidates else None
-        if target:
-            return f"मंदी | लक्ष्य Put स्ट्राइक: {target}", puts[target]
-        return "मंदी का संकेत, लेकिन सही स्ट्राइक नहीं मिला", None
+        candidates = sorted([k for k in puts if k > put_wall])
+        for k in candidates:
+            opt = puts[k]
+            iv = opt.get("iv", 0) / 100.0 if opt.get("iv") else 0.15
+            delta = calculate_delta(spot, k, T, r, iv, 'put')
+            ltp = opt.get("ltp", 0)
+            
+            # फ़िल्टर: Delta -0.55 से -0.45 के बीच और LTP > 0
+            if -0.55 <= delta <= -0.45 and ltp > 0:
+                return f"मंदी | लक्ष्य Put स्ट्राइक: {k} (Delta: {delta:.2f})", opt
+        return "मंदी का संकेत, लेकिन सही Greeks वाला विकल्प नहीं मिला", None
 
-# ---------- 3. Streamlit पेज सेटअप ----------
+# ---------- 4. Streamlit पेज सेटअप ----------
 st.set_page_config(page_title="Nifty Paper Bot", page_icon="📈", layout="centered")
 st.title("📈 Nifty 50 साप्ताहिक विकल्प पेपर ट्रेडिंग")
 st.caption("केवल पेपर ट्रेडिंग, कोई वास्तविक ऑर्डर नहीं")
@@ -78,9 +106,8 @@ if "paper_trades" not in st.session_state:
 if "breaker" not in st.session_state:
     st.session_state.breaker = TradeCircuitBreaker()
 
-# सिग्नल जांचने का बटन
 if st.button("Paper Signal Detector", type="primary", use_container_width=True):
-    with st.spinner("NSE से डेटा प्राप्त कर रहे हैं..."):
+    with st.spinner("NSE से डेटा और Greeks कैलकुलेट कर रहे हैं..."):
         try:
             with NSE(download_folder=".") as nse:
                 expiry_str = nse.get_futures_expiry("nifty")[0]
@@ -88,7 +115,7 @@ if st.button("Paper Signal Detector", type="primary", use_container_width=True):
                 chain = nse.compile_option_chain("nifty", expiry_date=expiry_date)
                 
                 spot = chain["underlying"]
-                rec_text, option_data = select_strike(chain, spot)
+                rec_text, option_data = select_strike(chain, spot, expiry_date)
                 
                 breaker = st.session_state.breaker
                 breaker.reset_if_new_day()
@@ -100,17 +127,15 @@ if st.button("Paper Signal Detector", type="primary", use_container_width=True):
                     st.metric("समाप्ति तिथि", expiry_str)
                     st.metric("PCR", f"{chain['pcr']:.2f}")
                     
-                    # मौका मिला है या नहीं, इसके आधार पर मैसेज
                     if option_data:
                         st.success(f"**मौका मिला! सिफारिश**: {rec_text}")
                         entry_price = option_data["ltp"]
                         
-                        # नया ट्रेड रिकॉर्ड करें
                         new_trade = {
                             "Date": datetime.now().strftime("%Y-%m-%d %H:%M"),
                             "Signal": rec_text.split('|')[0].strip(),
                             "Strike": option_data.get("strike", "N/A"),
-                            "Entry Price": entry_price,
+                            "Entry Price (LTP)": entry_price,
                             "Current Price": entry_price,
                             "PnL": 0.0,
                             "Status": "OPEN"
@@ -119,14 +144,13 @@ if st.button("Paper Signal Detector", type="primary", use_container_width=True):
                         breaker.record_trade()
                         st.info(f"✅ पेपर ट्रेड लॉग किया गया: {rec_text} @ ₹{entry_price}")
                     else:
-                        # अगर साइडवेज है या स्ट्राइक नहीं मिला
                         st.warning(f"**इंतज़ार करें**: {rec_text}")
                         st.info("आज कोई पेपर ट्रेड नहीं लिया गया।")
 
         except Exception as e:
             st.error(f"डेटा प्राप्त करने में विफल: {e}")
 
-# ---------- 4. पेपर ट्रेड्स की लिस्ट दिखाएं ----------
+# ---------- 5. पेपर ट्रेड्स की लिस्ट ----------
 st.divider()
 st.subheader("📝 आज के पेपर ट्रेड्स का रिकॉर्ड")
 
