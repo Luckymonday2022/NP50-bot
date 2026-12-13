@@ -81,8 +81,8 @@ if "paper_trades" not in st.session_state:
 if "breaker" not in st.session_state:
     st.session_state.breaker = TradeCircuitBreaker()
 
-# सिग्नल जांचने का बटन
-if st.button("सिग्नल जांचें और पेपर ट्रेड करें", type="primary", use_container_width=True):
+# सिग्नल जांचने का बटन (नाम बदल दिया गया है)
+if st.button("Paper Signal Detector", type="primary", use_container_width=True):
     with st.spinner("NSE से डेटा प्राप्त कर रहे हैं..."):
         try:
             with NSE(download_folder=".") as nse:
