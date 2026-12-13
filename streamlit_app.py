@@ -4,6 +4,7 @@ import pandas as pd
 from datetime import date
 from brokerkit import create_broker, Exchange, Segment
 
+# ---------- 1. दैनिक सर्किट ब्रेकर ----------
 class TradeCircuitBreaker:
     SOFT_LIMIT = -1500.0
     HARD_LIMIT = -1800.0
@@ -41,6 +42,7 @@ class TradeCircuitBreaker:
     def record_trade(self):
         self.trade_count += 1
 
+# ---------- 2. स्ट्राइक चयन तर्क ----------
 def select_strike(chain, spot):
     calls = [s for s in chain if s.strike > spot and s.call_oi > 0]
     puts  = [s for s in chain if s.strike < spot and s.put_oi > 0]
@@ -65,6 +67,7 @@ def select_strike(chain, spot):
     else:
         return "साइडवेज | Bull Put Spread का सुझाव"
 
+# ---------- 3. डेटा प्राप्त करना और सिफारिश ----------
 async def fetch_data_and_recommend():
     try:
         api_key = st.secrets["ANGEL_API_KEY"].strip()
@@ -86,10 +89,10 @@ async def fetch_data_and_recommend():
         return None, f"लॉगिन विफल: {e}"
 
     try:
-        # सही स्थान: analytics.expiry_list
+        # यहाँ analytics का उपयोग किया गया है
         expiries = await broker.analytics.expiry_list("NIFTY")
         nearest_expiry = expiries[0]
-
+        
         chain = await broker.analytics.get_option_chain(
             underlying="NIFTY", expiry=nearest_expiry
         )
@@ -97,7 +100,7 @@ async def fetch_data_and_recommend():
         spot = float(quote.last_price)
 
         breaker = TradeCircuitBreaker()
-
+        
         if not breaker.can_place_new_order():
             return None, "सर्किट ब्रेकर: आज का ट्रेड पूरा हो गया या हानि सीमा पार"
 
@@ -116,6 +119,7 @@ async def fetch_data_and_recommend():
     finally:
         await broker.close()
 
+# ---------- 4. Streamlit पेज ----------
 st.set_page_config(page_title="Nifty Paper Bot", page_icon="📈", layout="centered")
 st.title("📈 Nifty 50 साप्ताहिक विकल्प पेपर ट्रेडिंग")
 st.caption("केवल पेपर ट्रेडिंग, कोई वास्तविक ऑर्डर नहीं")
