@@ -1,2 +1,1 @@
-streamlit
-nse==5.0.0
+nse==5.1.3
