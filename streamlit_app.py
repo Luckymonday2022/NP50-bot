@@ -1,7 +1,6 @@
 import streamlit as st
 import asyncio
 import pandas as pd
-import pyotp
 from datetime import date
 from brokerkit import create_broker, Exchange, Segment
 
@@ -71,7 +70,6 @@ def select_strike(chain, spot):
 # ---------- 3. डेटा प्राप्त करना और सिफारिश ----------
 async def fetch_data_and_recommend():
     try:
-        # डेटा को साफ करना (ताकि कोई भी एक्स्ट्रा स्पेस एरर न दे)
         api_key = st.secrets["ANGEL_API_KEY"].strip()
         client_code = st.secrets["ANGEL_CLIENT_CODE"].strip()
         pin = st.secrets["ANGEL_PIN"].strip()
@@ -80,16 +78,13 @@ async def fetch_data_and_recommend():
         return None, f"क्रेडेंशियल पढ़ने में विफल: {e}"
 
     try:
-        # सीधे TOTP कोड जनरेट करके पास करें (ताकि समय की गड़बड़ी न हो)
-        totp = pyotp.TOTP(totp_secret)
-        current_totp = totp.now()
-
+        # सही पैरामीटर totp_secret का उपयोग करें
         broker = await create_broker(
             "angelone",
             api_key=api_key,
             client_code=client_code,
             mpin=pin,
-            totp=current_totp, # सीधे 6 अंकों का ताजा कोड भेजें
+            totp_secret=totp_secret,
         )
     except Exception as e:
         return None, f"लॉगिन विफल: {e}"
