@@ -78,7 +78,6 @@ async def fetch_data_and_recommend():
         return None, f"क्रेडेंशियल पढ़ने में विफल: {e}"
 
     try:
-        # सही पैरामीटर totp_secret का उपयोग करें
         broker = await create_broker(
             "angelone",
             api_key=api_key,
@@ -90,8 +89,10 @@ async def fetch_data_and_recommend():
         return None, f"लॉगिन विफल: {e}"
 
     try:
-        expiries = await broker.analytics.expiry_list("NIFTY")
+        # यहाँ instruments का उपयोग किया गया है
+        expiries = await broker.instruments.expiry_list("NIFTY")
         nearest_expiry = expiries[0]
+        
         chain = await broker.analytics.get_option_chain(
             underlying="NIFTY", expiry=nearest_expiry
         )
