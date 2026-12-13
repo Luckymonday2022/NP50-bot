@@ -78,11 +78,12 @@ async def fetch_data_and_recommend():
         return None, f"क्रेडेंशियल पढ़ने में विफल: {e}"
 
     try:
+        # यहाँ हमने 'pin' की जगह 'mpin' कर दिया है
         broker = await create_broker(
             "angelone",
             api_key=api_key,
             client_code=client_code,
-            pin=pin,
+            mpin=pin,
             totp_secret=totp_secret,
         )
     except Exception as e:
