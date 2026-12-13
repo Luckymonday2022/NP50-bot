@@ -1,7 +1,6 @@
 import streamlit as st
 import asyncio
-import pandas as pd
-from datetime import date
+from datetime import date, datetime
 from brokerkit import create_broker, Exchange, Segment
 
 # ---------- 1. दैनिक सर्किट ब्रेकर ----------
@@ -67,7 +66,36 @@ def select_strike(chain, spot):
     else:
         return "साइडवेज | Bull Put Spread का सुझाव"
 
-# ---------- 3. डेटा प्राप्त करना और सिफारिश ----------
+# ---------- 3. सभी अनुबंधों से स्वयं समाप्ति तिथि निकालें ----------
+async def get_nearest_expiry(broker):
+    # सभी अनुबंध प्राप्त करें
+    instruments = await broker.instruments.fetch_instruments()
+    
+    # NIFTY के सभी विकल्प अनुबंधों को फ़िल्टर करें
+    nifty_options = [
+        i for i in instruments 
+        if i.symbol and "NIFTY" in i.symbol.upper() and i.segment == Segment.FNO
+    ]
+    
+    if not nifty_options:
+        raise Exception("कोई NIFTY विकल्प अनुबंध नहीं मिला")
+    
+    # सभी समाप्ति तिथियां निकालें और डुप्लिकेट हटाएं
+    expiries = set()
+    for opt in nifty_options:
+        if opt.expiry:
+            expiries.add(opt.expiry)
+    
+    # क्रमबद्ध करें और निकटतम भविष्य की तिथि लौटाएं
+    today = date.today()
+    future_expiries = sorted([e for e in expiries if e >= today])
+    
+    if not future_expiries:
+        raise Exception("कोई भविष्य की समाप्ति तिथि नहीं मिली")
+    
+    return future_expiries[0]
+
+# ---------- 4. डेटा प्राप्त करना और सिफारिश ----------
 async def fetch_data_and_recommend():
     try:
         api_key = st.secrets["ANGEL_API_KEY"].strip()
@@ -89,10 +117,10 @@ async def fetch_data_and_recommend():
         return None, f"लॉगिन विफल: {e}"
 
     try:
-        # यहाँ instruments का उपयोग किया गया है
-        expiries = await broker.instruments.expiry_list("NIFTY")
-        nearest_expiry = expiries[0]
+        # स्वयं निकटतम समाप्ति तिथि निकालें
+        nearest_expiry = await get_nearest_expiry(broker)
         
+        # विकल्प श्रृंखला प्राप्त करें
         chain = await broker.analytics.get_option_chain(
             underlying="NIFTY", expiry=nearest_expiry
         )
@@ -119,7 +147,7 @@ async def fetch_data_and_recommend():
     finally:
         await broker.close()
 
-# ---------- 4. Streamlit पेज ----------
+# ---------- 5. Streamlit पेज ----------
 st.set_page_config(page_title="Nifty Paper Bot", page_icon="📈", layout="centered")
 st.title("📈 Nifty 50 साप्ताहिक विकल्प पेपर ट्रेडिंग")
 st.caption("केवल पेपर ट्रेडिंग, कोई वास्तविक ऑर्डर नहीं")
