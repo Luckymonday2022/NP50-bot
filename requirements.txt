@@ -1,2 +1,2 @@
 streamlit
-nse==4.0.1
+nse==5.0.0
