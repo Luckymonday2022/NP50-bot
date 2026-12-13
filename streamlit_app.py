@@ -89,8 +89,8 @@ async def fetch_data_and_recommend():
         return None, f"लॉगिन विफल: {e}"
 
     try:
-        # यहाँ analytics का उपयोग किया गया है
-        expiries = await broker.analytics.expiry_list("NIFTY")
+        # यहाँ instruments का उपयोग किया गया है
+        expiries = await broker.instruments.expiry_list("NIFTY")
         nearest_expiry = expiries[0]
         
         chain = await broker.analytics.get_option_chain(
