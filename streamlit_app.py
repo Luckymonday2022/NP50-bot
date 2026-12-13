@@ -26,6 +26,14 @@ class TradeCircuitBreaker:
             self.hard_stopped = False
             self.soft_warned = False
 
+    def update_pnl(self, pnl: float):
+        self.reset_if_new_day()
+        self.daily_pnl = pnl
+        if self.daily_pnl <= self.SOFT_LIMIT:
+            self.soft_warned = True
+        if self.daily_pnl <= self.HARD_LIMIT:
+            self.hard_stopped = True
+
     def can_place_new_order(self) -> bool:
         self.reset_if_new_day()
         if self.hard_stopped or self.trade_count >= self.MAX_TRADES_PER_DAY:
@@ -45,7 +53,7 @@ def calculate_delta(S, K, T, r, sigma, option_type='call'):
     else:
         return norm.cdf(d1) - 1.0
 
-# ---------- 3. स्ट्राइक चयन तर्क (OI + Greeks) ----------
+# ---------- 3. स्ट्राइक चयन तर्क ----------
 def select_strike(chain, spot, expiry_date):
     calls = {int(k): v["ce"] for k, v in chain["chain"].items() if int(k) > spot and v["ce"]["oi"] > 0}
     puts  = {int(k): v["pe"] for k, v in chain["chain"].items() if int(k) < spot and v["pe"]["oi"] > 0}
@@ -58,17 +66,14 @@ def select_strike(chain, spot, expiry_date):
     call_dist = call_wall - spot
     put_dist  = spot - put_wall
 
-    # समाप्ति तक का समय (सालों में)
     today = date.today()
     days_to_expiry = (expiry_date - today).days
     T = max(days_to_expiry, 1) / 365.0
-    r = 0.05  # रिस्क-फ्री रेट (5%)
+    r = 0.05
 
-    # अगर बाजार साइडवेज है
     if (call_dist <= put_dist * 1.5) and (put_dist <= call_dist * 1.5):
         return "साइडवेज बाजार | आज कोई स्पष्ट मौका नहीं है", None
         
-    # तेजी का मौका
     if call_dist > put_dist * 1.5:
         candidates = sorted([k for k in calls if k < call_wall])
         for k in candidates:
@@ -76,13 +81,10 @@ def select_strike(chain, spot, expiry_date):
             iv = opt.get("iv", 0) / 100.0 if opt.get("iv") else 0.15
             delta = calculate_delta(spot, k, T, r, iv, 'call')
             ltp = opt.get("ltp", 0)
-            
-            # फ़िल्टर: Delta 0.45 से 0.55 के बीच और LTP > 0
             if 0.45 <= delta <= 0.55 and ltp > 0:
-                return f"तेजी | लक्ष्य Call स्ट्राइक: {k} (Delta: {delta:.2f})", opt
-        return "तेजी का संकेत, लेकिन सही Greeks वाला विकल्प नहीं मिला", None
+                return f"तेजी | लक्ष्य Call स्ट्राइक: {k} (Delta: {delta:.2f})", opt, k, "CE"
+        return "तेजी का संकेत, लेकिन सही Greeks वाला विकल्प नहीं मिला", None, None, None
         
-    # मंदी का मौका
     if put_dist > call_dist * 1.5:
         candidates = sorted([k for k in puts if k > put_wall])
         for k in candidates:
@@ -90,11 +92,9 @@ def select_strike(chain, spot, expiry_date):
             iv = opt.get("iv", 0) / 100.0 if opt.get("iv") else 0.15
             delta = calculate_delta(spot, k, T, r, iv, 'put')
             ltp = opt.get("ltp", 0)
-            
-            # फ़िल्टर: Delta -0.55 से -0.45 के बीच और LTP > 0
             if -0.55 <= delta <= -0.45 and ltp > 0:
-                return f"मंदी | लक्ष्य Put स्ट्राइक: {k} (Delta: {delta:.2f})", opt
-        return "मंदी का संकेत, लेकिन सही Greeks वाला विकल्प नहीं मिला", None
+                return f"मंदी | लक्ष्य Put स्ट्राइक: {k} (Delta: {delta:.2f})", opt, k, "PE"
+        return "मंदी का संकेत, लेकिन सही Greeks वाला विकल्प नहीं मिला", None, None, None
 
 # ---------- 4. Streamlit पेज सेटअप ----------
 st.set_page_config(page_title="Nifty Paper Bot", page_icon="📈", layout="centered")
@@ -106,6 +106,7 @@ if "paper_trades" not in st.session_state:
 if "breaker" not in st.session_state:
     st.session_state.breaker = TradeCircuitBreaker()
 
+# सिग्नल जांचने का बटन
 if st.button("Paper Signal Detector", type="primary", use_container_width=True):
     with st.spinner("NSE से डेटा और Greeks कैलकुलेट कर रहे हैं..."):
         try:
@@ -115,7 +116,7 @@ if st.button("Paper Signal Detector", type="primary", use_container_width=True):
                 chain = nse.compile_option_chain("nifty", expiry_date=expiry_date)
                 
                 spot = chain["underlying"]
-                rec_text, option_data = select_strike(chain, spot, expiry_date)
+                rec_text, option_data, strike, opt_type = select_strike(chain, spot, expiry_date)
                 
                 breaker = st.session_state.breaker
                 breaker.reset_if_new_day()
@@ -134,8 +135,9 @@ if st.button("Paper Signal Detector", type="primary", use_container_width=True):
                         new_trade = {
                             "Date": datetime.now().strftime("%Y-%m-%d %H:%M"),
                             "Signal": rec_text.split('|')[0].strip(),
-                            "Strike": option_data.get("strike", "N/A"),
-                            "Entry Price (LTP)": entry_price,
+                            "Strike": strike,
+                            "Type": opt_type,
+                            "Entry Price": entry_price,
                             "Current Price": entry_price,
                             "PnL": 0.0,
                             "Status": "OPEN"
@@ -150,19 +152,48 @@ if st.button("Paper Signal Detector", type="primary", use_container_width=True):
         except Exception as e:
             st.error(f"डेटा प्राप्त करने में विफल: {e}")
 
-# ---------- 5. पेपर ट्रेड्स की लिस्ट ----------
+# ---------- 5. पेपर ट्रेड्स की लिस्ट और PnL अपडेट ----------
 st.divider()
 st.subheader("📝 आज के पेपर ट्रेड्स का रिकॉर्ड")
 
 if st.session_state.paper_trades:
+    # लाइव PnL अपडेट करने का बटन
+    if st.button("🔄 लाइव PnL अपडेट करें (Current Price)"):
+        with st.spinner("लाइव प्राइस अपडेट हो रही है..."):
+            try:
+                with NSE(download_folder=".") as nse:
+                    # चूंकि अभी सिर्फ 1 ट्रेड है, हम पहले ट्रेड का ही प्राइस अपडेट करेंगे
+                    for trade in st.session_state.paper_trades:
+                        if trade["Status"] == "OPEN":
+                            expiry_str = nse.get_futures_expiry("nifty")[0]
+                            expiry_date = datetime.strptime(expiry_str, "%d-%b-%Y").date()
+                            chain = nse.compile_option_chain("nifty", expiry_date=expiry_date)
+                            
+                            k = str(trade["Strike"])
+                            o_type = "ce" if trade["Type"] == "CE" else "pe"
+                            
+                            if k in chain["chain"]:
+                                new_ltp = chain["chain"][k][o_type]["ltp"]
+                                trade["Current Price"] = new_ltp
+                                # 65 लॉट साइज के हिसाब से PnL
+                                trade["PnL"] = (new_ltp - trade["Entry Price"]) * 65
+                    st.success("प्राइस अपडेट हो गई!")
+            except Exception as e:
+                st.error(f"अपडेट विफल: {e}")
+
     df = pd.DataFrame(st.session_state.paper_trades)
     st.dataframe(df, use_container_width=True)
     
+    # कुल PnL की गणना और सर्किट ब्रेकर की जांच
     total_pnl = df["PnL"].sum()
+    st.session_state.breaker.update_pnl(total_pnl)
+    
     if total_pnl < TradeCircuitBreaker.SOFT_LIMIT:
         st.warning(f"⚠️ दैनिक हानि ₹{abs(total_pnl):.0f} हो चुकी है (चेतावनी सीमा ₹{abs(TradeCircuitBreaker.SOFT_LIMIT):.0f})")
     if total_pnl < TradeCircuitBreaker.HARD_LIMIT:
         st.error(f"🛑 कठोर विराम! दैनिक हानि ₹{abs(total_pnl):.0f} हो चुकी है (सीमा ₹{abs(TradeCircuitBreaker.HARD_LIMIT):.0f})")
+    elif total_pnl > 0:
+        st.success(f"🎉 आप अभी ₹{total_pnl:.2f} के मुनाफे में हैं!")
 
     if st.button("आज के ट्रेड्स रीसेट करें"):
         st.session_state.paper_trades = []
