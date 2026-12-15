@@ -1,6 +1,6 @@
 import streamlit as st
 from datetime import datetime, timedelta
-from smartapi import SmartConnect
+from SmartApi import SmartConnect
 import pyotp
 import pandas as pd
 import requests
