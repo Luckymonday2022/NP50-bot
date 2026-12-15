@@ -59,7 +59,7 @@ def select_strike(chain, spot, expiry_date):
     puts  = {int(k): v["pe"] for k, v in chain["chain"].items() if int(k) < spot and v["pe"]["oi"] > 0}
              
     if not calls or not puts:
-        return "डेटा अपर्याप्त है", None
+        return "डेटा अपर्याप्त है", None, None, None
 
     call_wall = max(calls, key=lambda k: calls[k]["oi"])
     put_wall  = max(puts,  key=lambda k: puts[k]["oi"])
@@ -72,7 +72,7 @@ def select_strike(chain, spot, expiry_date):
     r = 0.05
 
     if (call_dist <= put_dist * 1.5) and (put_dist <= call_dist * 1.5):
-        return "साइडवेज बाजार | आज कोई स्पष्ट मौका नहीं है", None
+        return "साइडवेज बाजार | आज कोई स्पष्ट मौका नहीं है", None, None, None
         
     if call_dist > put_dist * 1.5:
         candidates = sorted([k for k in calls if k < call_wall])
@@ -105,9 +105,28 @@ if "paper_trades" not in st.session_state:
     st.session_state.paper_trades = []
 if "breaker" not in st.session_state:
     st.session_state.breaker = TradeCircuitBreaker()
+if "bot_active" not in st.session_state:
+    st.session_state.bot_active = False  # बॉट डिफ़ॉल्ट रूप से बंद रहेगा
 
-# सिग्नल जांचने का बटन
-if st.button("Paper Signal Detector", type="primary", use_container_width=True):
+# ---------- ON/OFF बटन ----------
+col1, col2 = st.columns(2)
+with col1:
+    if st.button("🟢 ON", use_container_width=True, disabled=st.session_state.bot_active):
+        st.session_state.bot_active = True
+        st.success("बॉट चालू हो गया है! अब आप सिग्नल जांच सकते हैं।")
+with col2:
+    if st.button("🔴 OFF", use_container_width=True, disabled=not st.session_state.bot_active):
+        st.session_state.bot_active = False
+        st.warning("बॉट बंद हो गया है।")
+
+# स्टेटस दिखाएं
+if st.session_state.bot_active:
+    st.info("📊 बॉट स्टेटस: **चालू (ON)** — आप सिग्नल जांच सकते हैं।")
+else:
+    st.info("⏸️ बॉट स्टेटस: **बंद (OFF)** — कृपया पहले ON बटन दबाएं।")
+
+# ---------- सिग्नल जांचने का बटन ----------
+if st.button("Paper Signal Detector", type="primary", use_container_width=True, disabled=not st.session_state.bot_active):
     with st.spinner("NSE से डेटा और Greeks कैलकुलेट कर रहे हैं..."):
         try:
             with NSE(download_folder=".") as nse:
@@ -157,12 +176,10 @@ st.divider()
 st.subheader("📝 आज के पेपर ट्रेड्स का रिकॉर्ड")
 
 if st.session_state.paper_trades:
-    # लाइव PnL अपडेट करने का बटन
-    if st.button("🔄 लाइव PnL अपडेट करें (Current Price)"):
+    if st.button("🔄 लाइव PnL अपडेट करें (Current Price)", use_container_width=True):
         with st.spinner("लाइव प्राइस अपडेट हो रही है..."):
             try:
                 with NSE(download_folder=".") as nse:
-                    # चूंकि अभी सिर्फ 1 ट्रेड है, हम पहले ट्रेड का ही प्राइस अपडेट करेंगे
                     for trade in st.session_state.paper_trades:
                         if trade["Status"] == "OPEN":
                             expiry_str = nse.get_futures_expiry("nifty")[0]
@@ -175,7 +192,6 @@ if st.session_state.paper_trades:
                             if k in chain["chain"]:
                                 new_ltp = chain["chain"][k][o_type]["ltp"]
                                 trade["Current Price"] = new_ltp
-                                # 65 लॉट साइज के हिसाब से PnL
                                 trade["PnL"] = (new_ltp - trade["Entry Price"]) * 65
                     st.success("प्राइस अपडेट हो गई!")
             except Exception as e:
@@ -184,7 +200,6 @@ if st.session_state.paper_trades:
     df = pd.DataFrame(st.session_state.paper_trades)
     st.dataframe(df, use_container_width=True)
     
-    # कुल PnL की गणना और सर्किट ब्रेकर की जांच
     total_pnl = df["PnL"].sum()
     st.session_state.breaker.update_pnl(total_pnl)
     
