@@ -6,7 +6,7 @@ import pandas as pd
 import requests
 
 st.set_page_config(page_title="SmartAPI Data Test", page_icon="🔍", layout="centered")
-st.title("🔍 Angel One SmartAPI — डेटा परीक्षण v2")
+st.title("🔍 Angel One SmartAPI — डेटा परीक्षण v3")
 st.caption("यह केवल डेटा जाँच है। कोई ऑर्डर नहीं, कोई पैसा नहीं।")
 
 def get_session():
@@ -25,11 +25,12 @@ def get_session():
 def get_option_greeks(auth_token, api_key, underlying="NIFTY", expiry="30DEC2025"):
     """
     Angel One optionGreek endpoint सीधे कॉल करें।
-    यह फ़ंक्शन SDK में नहीं है, इसलिए requests से कॉल कर रहे हैं।
+    टोकन में पहले से Bearer है, इसलिए दोबारा न जोड़ें।
     """
     url = "https://apiconnect.angelone.in/rest/secure/angelbroking/marketData/v1/optionGreek"
+    token = auth_token.replace("Bearer ", "").strip()
     headers = {
-        "Authorization": f"Bearer {auth_token}",
+        "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
         "Accept": "application/json",
         "X-UserType": "USER",
@@ -44,7 +45,6 @@ def get_option_greeks(auth_token, api_key, underlying="NIFTY", expiry="30DEC2025
     return r.json()
 
 def nearest_futures(scrip):
-    """आज से निकटतम भविष्य की समाप्ति वाला Nifty Futures चुनें"""
     today = datetime.now()
     candidates = []
     for s in scrip:
@@ -113,7 +113,6 @@ if st.button("🔍 डेटा जाँच चलाएं", type="primary", u
                 st.error("❌ Scrip Master में कोई भविष्य Nifty Futures नहीं मिला")
 
             # 4) विकल्प Greeks जाँच
-            # निकटतम साप्ताहिक समाप्ति (उदाहरण के लिए अगला मंगलवार)
             today = datetime.now()
             days_ahead = (1 - today.weekday()) % 7
             if days_ahead == 0:
