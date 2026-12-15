@@ -1,131 +1,299 @@
 import streamlit as st
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
+from nse import NSE
 from SmartApi import SmartConnect
 import pyotp
 import pandas as pd
-import requests
+import math, requests
+import numpy as np
+from scipy.stats import norm
 
-st.set_page_config(page_title="SmartAPI Data Test", page_icon="🔍", layout="centered")
-st.title("🔍 Angel One SmartAPI — डेटा परीक्षण v3")
-st.caption("यह केवल डेटा जाँच है। कोई ऑर्डर नहीं, कोई पैसा नहीं।")
+# ==================== कॉन्फ़िग ====================
+CAPITAL = 25000.0
+RISK_PER_TRADE = 500.0
+DAILY_LOSS_LIMIT = 1000.0
+MAX_TRADES_PER_DAY = 3
+MAX_CONSECUTIVE_LOSSES = 2
+MIN_RR = 2.0
+MAX_OPEN_POSITIONS = 1
+LOT_SIZE = 65
+FAST_EMA, SLOW_EMA = 9, 21
+RSI_PERIOD, ADX_PERIOD = 14, 14
+ENTRY_START, ENTRY_END, SQUARE_OFF = time(9,30), time(14,45), time(15,15)
+DELTA_LOW, DELTA_HIGH = 0.45, 0.65
+MAX_SPREAD_PCT = 0.01
+LIVE_TRADING_ENABLED = False
 
-def get_session():
+# ==================== सर्किट ब्रेकर (OI बॉट) ====================
+class TradeCircuitBreaker:
+    SOFT_LIMIT, HARD_LIMIT, MAX_TRADES_PER_DAY = -1500.0, -1800.0, 1
+    def __init__(self):
+        self.current_date = date.today(); self.daily_pnl = 0.0; self.trade_count = 0
+        self.hard_stopped = False; self.soft_warned = False
+    def reset_if_new_day(self):
+        if date.today() != self.current_date:
+            self.current_date = date.today(); self.daily_pnl = 0.0; self.trade_count = 0
+            self.hard_stopped = False; self.soft_warned = False
+    def update_pnl(self, pnl):
+        self.reset_if_new_day(); self.daily_pnl = pnl
+        if self.daily_pnl <= self.SOFT_LIMIT: self.soft_warned = True
+        if self.daily_pnl <= self.HARD_LIMIT: self.hard_stopped = True
+    def can_place_new_order(self):
+        self.reset_if_new_day()
+        return not (self.hard_stopped or self.trade_count >= self.MAX_TRADES_PER_DAY)
+    def record_trade(self): self.trade_count += 1
+
+# ==================== तकनीकी इंडिकेटर ====================
+def ema(s, p): return s.ewm(span=p, adjust=False).mean()
+def rsi(s, p=14):
+    d = s.diff(); g = d.clip(lower=0).rolling(p).mean(); l = (-d.clip(upper=0)).rolling(p).mean()
+    rs = g / l.replace(0, np.nan); return 100 - (100 / (1 + rs))
+def adx(df, p=14):
+    h, l, c = df["high"], df["low"], df["close"]
+    up, dn = h.diff(), -l.diff()
+    pdm = np.where((up > dn) & (up > 0), up, 0.0)
+    ndm = np.where((dn > up) & (dn > 0), dn, 0.0)
+    tr = pd.concat([h-l, (h-c.shift()).abs(), (l-c.shift()).abs()], axis=1).max(axis=1)
+    atr = tr.rolling(p).mean()
+    pdi = 100 * pd.Series(pdm, index=df.index).rolling(p).mean() / atr
+    ndi = 100 * pd.Series(ndm, index=df.index).rolling(p).mean() / atr
+    dx = 100 * (pdi-ndi).abs() / (pdi+ndi).replace(0, np.nan)
+    return dx.rolling(p).mean()
+
+# ==================== SmartAPI सत्र ====================
+def angel_session():
     api_key = st.secrets["ANGEL_API_KEY"].strip()
     client_code = st.secrets["ANGEL_CLIENT_CODE"].strip()
     pin = st.secrets["ANGEL_PIN"].strip()
     totp_secret = st.secrets["ANGEL_TOTP_SECRET"].strip()
-
     obj = SmartConnect(api_key=api_key)
     totp = pyotp.TOTP(totp_secret).now()
     data = obj.generateSession(client_code, pin, totp)
     if not data.get("status"):
         raise Exception(f"लॉगिन विफल: {data}")
-    return obj, data["data"]["jwtToken"]
+    return obj, data["data"]["jwtToken"], api_key
 
-def get_option_greeks(auth_token, api_key, underlying="NIFTY", expiry="30DEC2025"):
-    """
-    Angel One optionGreek endpoint सीधे कॉल करें।
-    टोकन में पहले से Bearer है, इसलिए दोबारा न जोड़ें।
-    """
-    url = "https://apiconnect.angelone.in/rest/secure/angelbroking/marketData/v1/optionGreek"
-    token = auth_token.replace("Bearer ", "").strip()
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "X-UserType": "USER",
-        "X-SourceID": "WEB",
-        "X-ClientLocalIP": "127.0.0.1",
-        "X-ClientPublicIP": "127.0.0.1",
-        "X-MACAddress": "00:00:00:00:00:00",
-        "X-PrivateKey": api_key,
-    }
-    payload = {"name": underlying, "expirydate": expiry}
-    r = requests.post(url, json=payload, headers=headers, timeout=30)
-    return r.json()
+def get_candles(obj, exchange, token, interval, days=3):
+    to_date = datetime.now(); from_date = to_date - timedelta(days=days)
+    r = obj.getCandleData({
+        "exchange": exchange, "symboltoken": token, "interval": interval,
+        "fromdate": from_date.strftime("%Y-%m-%d %H:%M"),
+        "todate": to_date.strftime("%Y-%m-%d %H:%M"),
+    })
+    if not (r.get("status") and r.get("data")): return None
+    df = pd.DataFrame(r["data"], columns=["time","open","high","low","close","volume"])
+    df["close"] = df["close"].astype(float); df["high"] = df["high"].astype(float)
+    df["low"] = df["low"].astype(float); df["volume"] = df["volume"].astype(float)
+    return df
 
-def nearest_futures(scrip):
-    today = datetime.now()
-    candidates = []
+def nearest_futures_token():
+    url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
+    scrip = requests.get(url, timeout=30).json()
+    today = datetime.now(); cands = []
     for s in scrip:
         if s.get("name") == "NIFTY" and s.get("exch_seg") == "NFO" and s.get("instrumenttype") == "FUTIDX":
             try:
                 exp = datetime.strptime(s.get("expiry", ""), "%d%b%Y")
-                if exp >= today:
-                    candidates.append((exp, s))
-            except Exception:
-                continue
-    if not candidates:
+                if exp >= today: cands.append((exp, s))
+            except Exception: pass
+    cands.sort(key=lambda x: x[0])
+    return cands[0][1] if cands else None
+
+def get_greeks(auth_token, api_key, expiry_str):
+    url = "https://apiconnect.angelone.in/rest/secure/angelbroking/marketData/v1/optionGreek"
+    token = auth_token.replace("Bearer ", "").strip()
+    headers = {
+        "Authorization": f"Bearer {token}", "Content-Type": "application/json",
+        "Accept": "application/json", "X-UserType": "USER", "X-SourceID": "WEB",
+        "X-ClientLocalIP": "127.0.0.1", "X-ClientPublicIP": "127.0.0.1",
+        "X-MACAddress": "00:00:00:00:00:00", "X-PrivateKey": api_key,
+    }
+    r = requests.post(url, json={"name": "NIFTY", "expirydate": expiry_str}, headers=headers, timeout=30)
+    return r.json()
+
+def nearest_weekly_expiry():
+    today = datetime.now()
+    days_ahead = (1 - today.weekday()) % 7
+    if days_ahead == 0: days_ahead = 7
+    return (today + timedelta(days=days_ahead)).strftime("%d%b%Y").upper()
+
+# ==================== EMA इंजन ====================
+def ema_engine_scan():
+    now_t = datetime.now().time()
+    if now_t < ENTRY_START: return "WAITING FOR MARKET", None, "9:30 AM से पहले"
+    if now_t > ENTRY_END: return "STOPPED", None, "2:45 PM के बाद नई एंट्री नहीं"
+
+    obj, auth_token, api_key = angel_session()
+    df5 = get_candles(obj, "NSE", "99926000", "FIVE_MINUTE")
+    df15 = get_candles(obj, "NSE", "99926000", "FIFTEEN_MINUTE")
+    fut = nearest_futures_token()
+    if df5 is None or df15 is None or fut is None:
+        return "ERROR", None, "5m/15m कैंडल या Futures अनुबंध उपलब्ध नहीं"
+    dff = get_candles(obj, "NFO", fut["token"], "FIVE_MINUTE")
+    if dff is None:
+        return "ERROR", None, "Futures 5m कैंडल उपलब्ध नहीं"
+
+    df5 = df5.copy(); df5["ema9"] = ema(df5["close"], FAST_EMA); df5["ema21"] = ema(df5["close"], SLOW_EMA)
+    df5["rsi"] = rsi(df5["close"], RSI_PERIOD); df5["adx"] = adx(df5, ADX_PERIOD)
+    df15 = df15.copy(); df15["ema9"] = ema(df15["close"], FAST_EMA); df15["ema21"] = ema(df15["close"], SLOW_EMA)
+
+    c5 = df5.iloc[:-1]; c15 = df15.iloc[:-1]
+    if len(c5) < 3 or len(c15) < 2: return "INITIALIZING", None, "इतिहास अपर्याप्त"
+    last, prev, t15 = c5.iloc[-1], c5.iloc[-2], c15.iloc[-1]
+
+    # Futures VWAP और वॉल्यूम औसत (पूर्ण कैंडल)
+    dff = dff.iloc[:-1].copy()
+    if len(dff) < 20: return "INITIALIZING", None, "Futures इतिहास अपर्याप्त"
+    dff["tp"] = (dff["high"] + dff["low"] + dff["close"]) / 3
+    dff["cum_v"] = dff["volume"].cumsum()
+    dff["cum_pv"] = (dff["tp"] * dff["volume"]).cumsum()
+    dff["vwap"] = dff["cum_pv"] / dff["cum_v"].replace(0, np.nan)
+    vwap_last = dff["vwap"].iloc[-1]
+    vol_avg20 = dff["volume"].iloc[-21:-1].mean()
+    vol_ok = dff["volume"].iloc[-1] > vol_avg20
+    fut_price = dff["close"].iloc[-1]
+
+    bull_cross = (prev["ema9"] <= prev["ema21"]) and (last["ema9"] > last["ema21"])
+    bear_cross = (prev["ema9"] >= prev["ema21"]) and (last["ema9"] < last["ema21"])
+
+    expiry_str = nearest_weekly_expiry()
+    greeks = get_greeks(auth_token, api_key, expiry_str)
+    g_data = greeks.get("data", []) if greeks.get("status") else []
+
+    def find_delta_ok(side):
+        for g in g_data:
+            d = float(g.get("delta", 0) or 0)
+            if side == "CE" and DELTA_LOW <= d <= DELTA_HIGH:
+                return g
+            if side == "PE" and -DELTA_HIGH <= d <= -DELTA_LOW:
+                return g
         return None
-    candidates.sort(key=lambda x: x[0])
-    return candidates[0][1]
 
-if st.button("🔍 डेटा जाँच चलाएं", type="primary", use_container_width=True):
-    with st.spinner("SmartAPI से डेटा ला रहे हैं..."):
-        try:
-            obj, auth_token = get_session()
-            st.success("✅ लॉगिन सफल")
+    if (bull_cross and t15["ema9"] > t15["ema21"] and last["close"] > max(last["ema9"], last["ema21"])
+        and 55 <= last["rsi"] <= 70 and fut_price > vwap_last and vol_ok and last["adx"] > 25):
+        g = find_delta_ok("CE")
+        if g: return "SIGNAL DETECTED", {"side": "CE", "spot": last["close"], "delta": g.get("delta"), "expiry": expiry_str}, "तेजी की सभी शर्तें पूरी"
+        return "SCANNING", None, "तेजी सिग्नल, पर Delta फ़िल्टर में विकल्प नहीं"
 
-            to_date = datetime.now()
-            from_date = to_date - timedelta(days=3)
+    if (bear_cross and t15["ema9"] < t15["ema21"] and last["close"] < min(last["ema9"], last["ema21"])
+        and 30 <= last["rsi"] <= 45 and fut_price < vwap_last and vol_ok and last["adx"] > 25):
+        g = find_delta_ok("PE")
+        if g: return "SIGNAL DETECTED", {"side": "PE", "spot": last["close"], "delta": g.get("delta"), "expiry": expiry_str}, "मंदी की सभी शर्तें पूरी"
+        return "SCANNING", None, "मंदी सिग्नल, पर Delta फ़िल्टर में विकल्प नहीं"
 
-            # 1) Nifty 5m
-            params5 = {
-                "exchange": "NSE",
-                "symboltoken": "99926000",
-                "interval": "FIVE_MINUTE",
-                "fromdate": from_date.strftime("%Y-%m-%d %H:%M"),
-                "todate": to_date.strftime("%Y-%m-%d %H:%M"),
-            }
-            r5 = obj.getCandleData(params5)
-            if r5.get("status") and r5.get("data"):
-                st.success(f"✅ Nifty 5m कैंडल मिले: {len(r5['data'])}")
-                st.dataframe(pd.DataFrame(r5["data"][-5:], columns=["time","open","high","low","close","volume"]))
-            else:
-                st.error(f"❌ 5m कैंडल नहीं मिले: {r5}")
+    return "SCANNING", None, "कोई मान्य सिग्नल नहीं"
 
-            # 2) Nifty 15m
-            r15 = obj.getCandleData(dict(params5, interval="FIFTEEN_MINUTE"))
-            if r15.get("status") and r15.get("data"):
-                st.success(f"✅ Nifty 15m कैंडल मिले: {len(r15['data'])}")
-            else:
-                st.error(f"❌ 15m कैंडल नहीं मिले: {r15}")
+# ==================== OI बॉट के लिए आपका पुराना लॉजिक ====================
+def calculate_delta(S, K, T, r, sigma, option_type='call'):
+    if T <= 0 or sigma <= 0: return 0.0
+    d1 = (math.log(S/K) + (r + 0.5*sigma**2)*T) / (sigma*math.sqrt(T))
+    return norm.cdf(d1) if option_type=='call' else norm.cdf(d1) - 1.0
 
-            # 3) निकटतम Futures अनुबंध
-            url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
-            scrip = requests.get(url, timeout=30).json()
-            fut = nearest_futures(scrip)
-            if fut:
-                st.success(f"✅ निकटतम Nifty Futures: Token {fut.get('token')} (expiry {fut.get('expiry')})")
-                params_fut = {
-                    "exchange": "NFO",
-                    "symboltoken": fut["token"],
-                    "interval": "FIVE_MINUTE",
-                    "fromdate": from_date.strftime("%Y-%m-%d %H:%M"),
-                    "todate": to_date.strftime("%Y-%m-%d %H:%M"),
-                }
-                rf = obj.getCandleData(params_fut)
-                if rf.get("status") and rf.get("data"):
-                    st.success(f"✅ Futures 5m कैंडल मिले: {len(rf['data'])}")
+# ==================== रजिस्ट्री ====================
+STRATEGY_ORDER = ["EMA Crossover","VWAP Pullback","Range Breakout","Iron Condor","Bull Put Spread","Calendar Spread","Moving Average"]
+STRATEGY_RULES = {name: None for name in STRATEGY_ORDER}
+STRATEGY_RULES["EMA Crossover"] = {"configured": True}
+def strategy_missing_requirements(name):
+    return None if STRATEGY_RULES.get(name) else "नियम/सेटिंग्स अपरिभाषित (Not Configured)"
+
+# ==================== UI ====================
+st.set_page_config(page_title="Lucky's Trading Dashboard", page_icon="📈", layout="wide")
+st.markdown("""
+<style>
+.dark-box {background-color:#0b1220; padding:14px; border-radius:12px; color:#e6edf3;}
+.paper-badge {background-color:#1f6feb; color:white; padding:4px 10px; border-radius:6px; font-size:12px;}
+</style>
+""", unsafe_allow_html=True)
+st.markdown("### 🍀 Lucky's | Trading Dashboard")
+
+if "active_view" not in st.session_state: st.session_state.active_view = "strategy"
+col_main, col_oi = st.columns([3,1])
+with col_oi:
+    if st.button("🔍 Open OI + Delta Paper Bot", use_container_width=True):
+        st.session_state.active_view = "oi_bot"
+
+if st.session_state.active_view == "strategy":
+    left, right = st.columns([2,1])
+    with left:
+        st.markdown('<div class="dark-box">', unsafe_allow_html=True)
+        c1, c2 = st.columns([2,1])
+        with c1: st.markdown("## NIFTY 50")
+        with c2: st.markdown('<span class="paper-badge">PAPER MODE</span>', unsafe_allow_html=True)
+        st.caption("कैंडलस्टिक चार्ट के लिए डेटा स्रोत अभी जोड़ा नहीं गया है।")
+        st.markdown('</div>', unsafe_allow_html=True)
+    with right:
+        st.markdown("### STRATEGY CONTROL")
+        if "master_on" not in st.session_state: st.session_state.master_on = False
+        if "toggles" not in st.session_state: st.session_state.toggles = {n: False for n in STRATEGY_ORDER}
+        if "runners" not in st.session_state: st.session_state.runners = {n: "Not Configured" for n in STRATEGY_ORDER}
+        st.session_state.master_on = st.toggle("Master On / Off", value=st.session_state.master_on)
+        selected = None
+        for name in STRATEGY_ORDER:
+            colA, colB = st.columns([3,1])
+            with colA:
+                rc = st.radio(label=name, options=[name], key=f"radio_{name}", label_visibility="collapsed")
+            with colB:
+                tv = st.toggle(label=f"toggle_{name}", value=st.session_state.toggles[name], key=f"toggle_{name}", label_visibility="collapsed")
+            if tv != st.session_state.toggles[name]:
+                st.session_state.toggles[name] = tv
+                miss = strategy_missing_requirements(name)
+                if tv:
+                    st.session_state.runners[name] = "Not Configured" if miss else ("Running" if st.session_state.master_on else "Ready")
                 else:
-                    st.error(f"❌ Futures कैंडल नहीं मिले: {rf}")
+                    if st.session_state.runners[name] == "Running": st.session_state.runners[name] = "Stopped"
+            st.caption(f"स्टेटस: **{st.session_state.runners[name]}** — {strategy_missing_requirements(name) or 'तैयार'}")
+            if rc == name: selected = name
+        if not st.session_state.master_on:
+            for name in STRATEGY_ORDER:
+                if st.session_state.toggles[name] and st.session_state.runners[name] == "Running":
+                    st.session_state.runners[name] = "Stopped"
+
+        if st.button("Deploy Selected Strategy", use_container_width=True, type="primary"):
+            if selected is None: st.warning("कोई रणनीति चुनें।")
             else:
-                st.error("❌ Scrip Master में कोई भविष्य Nifty Futures नहीं मिला")
+                miss = strategy_missing_requirements(selected)
+                if miss:
+                    st.session_state.runners[selected] = "Not Configured"; st.error(f"{selected}: {miss}")
+                else:
+                    st.session_state.toggles[selected] = True
+                    if st.session_state.master_on:
+                        st.session_state.runners[selected] = "Running"; st.success(f"{selected} शुरू हो गई (पेपर मोड)।")
+                    else:
+                        st.session_state.runners[selected] = "Ready"; st.info(f"{selected} तैयार है, लेकिन Master Off है—नई एंट्री नहीं होगी।")
+        st.caption("Example strategies")
 
-            # 4) विकल्प Greeks जाँच
-            today = datetime.now()
-            days_ahead = (1 - today.weekday()) % 7
-            if days_ahead == 0:
-                days_ahead = 7
-            nearest_tue = today + timedelta(days=days_ahead)
-            expiry_str = nearest_tue.strftime("%d%b%Y").upper()
+        # EMA Crossover असली इंजन स्कैन
+        if st.session_state.toggles["EMA Crossover"] and st.session_state.master_on:
+            if st.button("📡 EMA स्कैन करें", use_container_width=True):
+                with st.spinner("SmartAPI से डेटा और संकेतक जाँच रहे हैं..."):
+                    try:
+                        status, sig, reason = ema_engine_scan()
+                        st.info(f"स्टेटस: **{status}** — {reason}")
+                        if sig:
+                            st.success(f"सिग्नल: {sig['side']} | Spot {sig['spot']:.2f} | Delta {sig['delta']} | Expiry {sig['expiry']}")
+                    except Exception as e:
+                        st.error(f"स्कैन विफल: {e}")
 
-            greeks = get_option_greeks(auth_token, st.secrets["ANGEL_API_KEY"].strip(), "NIFTY", expiry_str)
-            if greeks.get("status") and greeks.get("data"):
-                st.success(f"✅ Greeks डेटा मिला (expiry {expiry_str})")
-                st.dataframe(pd.DataFrame(greeks["data"][:5]))
-            else:
-                st.warning(f"⚠️ Greeks नहीं मिला ({expiry_str}): {greeks}")
-
-        except Exception as e:
-            st.error(f"❌ परीक्षण विफल: {e}")
+elif st.session_state.active_view == "oi_bot":
+    st.subheader("📈 OI + Delta + सर्किट ब्रेकर पेपर बॉट")
+    if st.button("⬅ मुख्य पैनल पर वापस जाएं"): st.session_state.active_view = "strategy"
+    if "paper_trades" not in st.session_state: st.session_state.paper_trades = []
+    if "breaker" not in st.session_state: st.session_state.breaker = TradeCircuitBreaker()
+    if "bot_active" not in st.session_state: st.session_state.bot_active = False
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("🟢 ON", use_container_width=True, disabled=st.session_state.bot_active): st.session_state.bot_active = True
+    with c2:
+        if st.button("🔴 OFF", use_container_width=True, disabled=not st.session_state.bot_active): st.session_state.bot_active = False
+    if st.button("Paper Signal Detector", type="primary", use_container_width=True, disabled=not st.session_state.bot_active):
+        with st.spinner("NSE से डेटा..."):
+            try:
+                with NSE(download_folder=".") as nse:
+                    expiry_str = nse.get_futures_expiry("nifty")[0]
+                    expiry_date = datetime.strptime(expiry_str, "%d-%b-%Y").date()
+                    chain = nse.compile_option_chain("nifty", expiry_date=expiry_date)
+                    spot = chain["underlying"]
+                    st.metric("Nifty वर्तमान मूल्य", f"{spot:.2f}")
+                    st.metric("समाप्ति तिथि", expiry_str)
+                    st.metric("PCR", f"{chain['pcr']:.2f}")
+            except Exception as e: st.error(f"डेटा प्राप्त करने में विफल: {e}")
