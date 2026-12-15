@@ -47,8 +47,8 @@ class TradeCircuitBreaker:
 class EmaPaperRunner:
     def __init__(self):
         self.current_date = date.today()
-        self.trades = []          # पूरे ट्रेड लॉग
-        self.open_trade = None    # वर्तमान खुला ट्रेड
+        self.trades = []
+        self.open_trade = None
         self.trades_today = 0
         self.consecutive_losses = 0
         self.daily_pnl = 0.0
@@ -74,7 +74,7 @@ class EmaPaperRunner:
         qty = LOT_SIZE
         risk_per_unit = entry_price - stop_price
         est_risk = risk_per_unit * qty
-        if est_risk > RISK_PER_TRADE or est_risk * qty > CAPITAL:
+        if est_risk > RISK_PER_TRADE or est_risk > CAPITAL:
             return False, f"जोखिम ₹{est_risk:.0f} > ₹{RISK_PER_TRADE:.0f}—ट्रेड छोड़ा"
         self.open_trade = {
             "Date": datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -91,15 +91,12 @@ class EmaPaperRunner:
         if not t: return
         t["Current"] = new_price
         t["PnL"] = (new_price - t["Entry"]) * t["Qty"]
-        # 1R पर ब्रेकईवन
         risk = t["Entry"] - t["Stop"]
         if not t["1R_done"] and new_price >= t["Entry"] + risk:
             t["Stop"] = t["Entry"]
             t["1R_done"] = True
-        # ट्रेलिंग स्टॉप (टारगेट की ओर)
         if new_price > t["Entry"]:
             t["Stop"] = max(t["Stop"], new_price - risk)
-        # एग्ज़िट जाँच
         if new_price <= t["Stop"]:
             t["Status"] = "CLOSED (SL)"
             self._close(t)
@@ -246,10 +243,8 @@ def ema_engine_scan(runner):
                 return g
         return None
 
-    # खुले ट्रेड का प्राइस अपडेट
     if runner.open_trade:
         g_cur = find_delta_ok(runner.open_trade["Side"])
-        # यहाँ वास्तविक विकल्प प्रीमियम का उपयोग करना चाहिए; फिलहाल सिम्युलेशन में spot आधारित अनुमान
         if g_cur:
             est_premium = float(g_cur.get("ltp", 0) or 0)
             if est_premium > 0:
@@ -258,7 +253,6 @@ def ema_engine_scan(runner):
             return "TRADE ACTIVE", None, f"खुला: {runner.open_trade['Side']} {runner.open_trade['Strike']} @ {runner.open_trade['Entry']}"
         return "TRADE COMPLETED", None, "पोजीशन बंद"
 
-    # नया ट्रेड खोलने की जाँच
     ok, msg = runner.can_open()
     if not ok: return "RISK LIMIT REACHED", None, msg
 
@@ -374,7 +368,6 @@ if st.session_state.active_view == "strategy":
                     except Exception as e:
                         st.error(f"स्कैन विफल: {e}")
 
-            # पेपर ट्रेड टेबल
             runner = st.session_state.ema_runner
             st.markdown("#### 📝 EMA पेपर ट्रेड रिकॉर्ड")
             all_trades = runner.trades + ([runner.open_trade] if runner.open_trade else [])
