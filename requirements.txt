@@ -2,3 +2,6 @@ streamlit
 nse==5.1.3
 pandas
 scipy
+smartapi-python
+pyotp
+requests
