@@ -7,3 +7,4 @@ pyotp
 requests
 numpy
 logzero
+websocket-client
