@@ -8,5 +8,3 @@ requests
 numpy
 logzero
 websocket-client
-gspread
-google-auth
