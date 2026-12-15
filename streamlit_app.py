@@ -7,8 +7,6 @@ import pandas as pd
 import math, requests
 import numpy as np
 from scipy.stats import norm
-import gspread
-from google.oauth2.service_account import Credentials
 
 # ==================== कॉन्फ़िग ====================
 CAPITAL = 25000.0
@@ -25,48 +23,6 @@ ENTRY_START, ENTRY_END, SQUARE_OFF = time(9,30), time(14,45), time(15,15)
 DELTA_LOW, DELTA_HIGH = 0.45, 0.65
 MAX_SPREAD_PCT = 0.01
 LIVE_TRADING_ENABLED = False
-
-# ==================== Google Sheets ====================
-SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive",
-]
-
-def get_gsheet_client():
-    try:
-        creds_dict = dict(st.secrets["gcp_service_account"])
-        if "private_key" in creds_dict:
-            creds_dict["private_key"] = creds_dict["private_key"].replace("\\n", "\n")
-        creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
-        return gspread.authorize(creds)
-    except Exception as e:
-        st.warning(f"Google Sheets कनेक्शन विफल: {e}")
-        return None
-
-def log_to_gsheet(row_dict):
-    try:
-        client = get_gsheet_client()
-        if client is None:
-            return False
-        sheet_id = st.secrets["GOOGLE_SHEET_ID"]
-        ws = client.open_by_key(sheet_id).sheet1
-        if ws.cell(1, 1).value is None:
-            ws.append_row(["Date", "Event", "Side", "Strike", "Entry", "Stop", "Target", "PnL", "Status"])
-        ws.append_row([
-            row_dict.get("Date", ""),
-            row_dict.get("Event", ""),
-            row_dict.get("Side", ""),
-            row_dict.get("Strike", ""),
-            row_dict.get("Entry", ""),
-            row_dict.get("Stop", ""),
-            row_dict.get("Target", ""),
-            row_dict.get("PnL", ""),
-            row_dict.get("Status", ""),
-        ])
-        return True
-    except Exception as e:
-        st.warning(f"Google Sheet में लॉग विफल: {e}")
-        return False
 
 # ==================== सर्किट ब्रेकर (OI बॉट) ====================
 class TradeCircuitBreaker:
@@ -128,11 +84,6 @@ class EmaPaperRunner:
             "PnL": 0.0, "Status": "OPEN", "1R_done": False
         }
         self.trades_today += 1
-        log_to_gsheet({
-            "Date": self.open_trade["Date"], "Event": "Trade Opened",
-            "Side": side, "Strike": strike, "Entry": entry_price,
-            "Stop": stop_price, "Target": target_price, "PnL": 0.0, "Status": "OPEN"
-        })
         return True, "पेपर ट्रेड खुला"
 
     def update_price(self, new_price):
@@ -162,12 +113,6 @@ class EmaPaperRunner:
             self.consecutive_losses = 0
         if self.daily_pnl <= -DAILY_LOSS_LIMIT or self.consecutive_losses >= MAX_CONSECUTIVE_LOSSES:
             self.hard_stopped = True
-        log_to_gsheet({
-            "Date": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "Event": "Trade Closed", "Side": t["Side"], "Strike": t["Strike"],
-            "Entry": t["Entry"], "Stop": t["Stop"], "Target": t["Target"],
-            "PnL": t["PnL"], "Status": t["Status"]
-        })
         self.open_trade = None
 
 # ==================== तकनीकी इंडिकेटर ====================
@@ -388,12 +333,6 @@ if st.session_state.active_view == "strategy":
                 miss = strategy_missing_requirements(name)
                 if tv:
                     st.session_state.runners[name] = "Not Configured" if miss else ("Running" if st.session_state.master_on else "Ready")
-                    if not miss and st.session_state.master_on:
-                        log_to_gsheet({
-                            "Date": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                            "Event": "Strategy Deployed", "Side": "", "Strike": "",
-                            "Entry": "", "Stop": "", "Target": "", "PnL": "", "Status": "Running"
-                        })
                 else:
                     if st.session_state.runners[name] == "Running": st.session_state.runners[name] = "Stopped"
             st.caption(f"स्टेटस: **{st.session_state.runners[name]}** — {strategy_missing_requirements(name) or 'तैयार'}")
@@ -437,20 +376,6 @@ if st.session_state.active_view == "strategy":
                 st.info(f"दैनिक PnL: ₹{runner.daily_pnl:.2f} | आज के ट्रेड: {runner.trades_today}/{MAX_TRADES_PER_DAY} | लगातार हानि: {runner.consecutive_losses}")
             else:
                 st.info("अभी कोई EMA पेपर ट्रेड नहीं।")
-
-            st.markdown("#### 📊 Google Sheet से पूरा इतिहास")
-            try:
-                client = get_gsheet_client()
-                if client:
-                    sheet_id = st.secrets["GOOGLE_SHEET_ID"]
-                    ws = client.open_by_key(sheet_id).sheet1
-                    data = ws.get_all_records()
-                    if data:
-                        st.dataframe(pd.DataFrame(data), use_container_width=True)
-                    else:
-                        st.info("Google Sheet अभी खाली है।")
-            except Exception as e:
-                st.warning(f"Google Sheet पढ़ने में विफल: {e}")
 
 elif st.session_state.active_view == "oi_bot":
     st.subheader("📈 OI + Delta + सर्किट ब्रेकर पेपर बॉट")
