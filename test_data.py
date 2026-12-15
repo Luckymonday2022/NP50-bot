@@ -141,7 +141,6 @@ def ema_engine_scan():
     if len(c5) < 3 or len(c15) < 2: return "INITIALIZING", None, "इतिहास अपर्याप्त"
     last, prev, t15 = c5.iloc[-1], c5.iloc[-2], c15.iloc[-1]
 
-    # Futures VWAP और वॉल्यूम औसत (पूर्ण कैंडल)
     dff = dff.iloc[:-1].copy()
     if len(dff) < 20: return "INITIALIZING", None, "Futures इतिहास अपर्याप्त"
     dff["tp"] = (dff["high"] + dff["low"] + dff["close"]) / 3
@@ -182,12 +181,6 @@ def ema_engine_scan():
         return "SCANNING", None, "मंदी सिग्नल, पर Delta फ़िल्टर में विकल्प नहीं"
 
     return "SCANNING", None, "कोई मान्य सिग्नल नहीं"
-
-# ==================== OI बॉट के लिए आपका पुराना लॉजिक ====================
-def calculate_delta(S, K, T, r, sigma, option_type='call'):
-    if T <= 0 or sigma <= 0: return 0.0
-    d1 = (math.log(S/K) + (r + 0.5*sigma**2)*T) / (sigma*math.sqrt(T))
-    return norm.cdf(d1) if option_type=='call' else norm.cdf(d1) - 1.0
 
 # ==================== रजिस्ट्री ====================
 STRATEGY_ORDER = ["EMA Crossover","VWAP Pullback","Range Breakout","Iron Condor","Bull Put Spread","Calendar Spread","Moving Average"]
