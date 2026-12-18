@@ -118,12 +118,14 @@ def nearest_weekly_expiry():
 def load_trades():
     if not os.path.exists(TRADES_FILE):
         return {"date": str(date.today()), "trades": [], "open": None,
-                "daily_pnl": 0.0, "trades_today": 0, "consecutive_losses": 0}
+                "daily_pnl": 0.0, "trades_today": 0, "consecutive_losses": 0, "scan_log": []}
     with open(TRADES_FILE, "r") as f:
         data = json.load(f)
     if data.get("date") != str(date.today()):
         data = {"date": str(date.today()), "trades": [], "open": None,
-                "daily_pnl": 0.0, "trades_today": 0, "consecutive_losses": 0}
+                "daily_pnl": 0.0, "trades_today": 0, "consecutive_losses": 0, "scan_log": data.get("scan_log", [])}
+    if "scan_log" not in data:
+        data["scan_log"] = []
     return data
 
 def save_trades(data):
@@ -135,9 +137,10 @@ def main():
     now_t = datetime.now().time()
     data = load_trades()
 
-    # trades.json हमेशा बनी रहे (चाहे कोई ट्रेड हो या नहीं)
-    if not os.path.exists(TRADES_FILE):
-        save_trades(data)
+    # हर स्कैन का समय लॉग करें (अंतिम 50)
+    data["scan_log"].append(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    data["scan_log"] = data["scan_log"][-50:]
+    save_trades(data)
 
     # 3:15 PM के बाद सब बंद
     if now_t > SQUARE_OFF:
@@ -146,7 +149,7 @@ def main():
             data["open"]["PnL"] = data["open"].get("PnL", 0.0)
             data["trades"].append(data["open"])
             data["open"] = None
-        save_trades(data)
+            save_trades(data)
         print("सत्र समाप्त (3:15 PM के बाद)।")
         return
 
