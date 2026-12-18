@@ -18,16 +18,17 @@ MIN_RR = 2.0
 MAX_OPEN_POSITIONS = 1
 LOT_SIZE = 65
 FAST_EMA, SLOW_EMA = 9, 21
-RSI_PERIOD, ADX_PERIOD = 14, 14
+RSI_PERIOD, ADX_PERIOD, ATR_PERIOD = 14, 14, 14
 ENTRY_START, ENTRY_END, SQUARE_OFF = time(9,30), time(14,45), time(15,15)
 DELTA_LOW, DELTA_HIGH = 0.45, 0.65
 MAX_SPREAD_PCT = 0.01
 LIVE_TRADING_ENABLED = False
 CACHE_TTL = 120
+SPREAD_FILTER_ENABLED = False  # अभी bid-ask डेटा उपलब्ध नहीं
 
 TRADES_JSON_URL = "https://raw.githubusercontent.com/luckymonday2022/NP50-bot/main/trades.json"
 
-# ==================== सर्किट ब्रेकर ====================
+# ==================== सर्किट ब्रेकर (OI बॉट) ====================
 class TradeCircuitBreaker:
     SOFT_LIMIT, HARD_LIMIT, MAX_TRADES_PER_DAY = -1500.0, -1800.0, 1
     def __init__(self):
@@ -84,7 +85,7 @@ class EmaPaperRunner:
             "Side": side, "Strike": strike, "Expiry": expiry,
             "Entry": entry_price, "Stop": stop_price, "Target": target_price,
             "Qty": qty, "Current": entry_price,
-            "PnL": 0.0, "Status": "OPEN", "1R_done": False
+            "PnL": 0.0, "Status": "OPEN", "1R_done": False, "Strategy": "EMA Crossover"
         }
         self.trades_today += 1
         return True, "पेपर ट्रेड खुला"
@@ -110,10 +111,78 @@ class EmaPaperRunner:
     def _close(self, t):
         self.trades.append(t)
         self.daily_pnl += t["PnL"]
-        if t["PnL"] < 0:
-            self.consecutive_losses += 1
-        else:
+        if t["PnL"] < 0: self.consecutive_losses += 1
+        else: self.consecutive_losses = 0
+        if self.daily_pnl <= -DAILY_LOSS_LIMIT or self.consecutive_losses >= MAX_CONSECUTIVE_LOSSES:
+            self.hard_stopped = True
+        self.open_trade = None
+
+# ==================== VWAP पेपर ट्रेड रनर ====================
+class VwapPaperRunner:
+    def __init__(self):
+        self.current_date = date.today()
+        self.trades = []
+        self.open_trade = None
+        self.trades_today = 0
+        self.consecutive_losses = 0
+        self.daily_pnl = 0.0
+        self.hard_stopped = False
+
+    def reset_if_new_day(self):
+        if date.today() != self.current_date:
+            self.current_date = date.today()
+            self.trades_today = 0
+            self.daily_pnl = 0.0
             self.consecutive_losses = 0
+            self.hard_stopped = False
+
+    def can_open(self):
+        self.reset_if_new_day()
+        if self.hard_stopped: return False, "दैनिक हानि/लगातार हानि सीमा पार"
+        if self.open_trade: return False, "पहले से एक पोजीशन खुली है"
+        if self.trades_today >= MAX_TRADES_PER_DAY: return False, "दैनिक ट्रेड सीमा पूरी"
+        if self.consecutive_losses >= MAX_CONSECUTIVE_LOSSES: return False, "लगातार 2 हानि—आज बंद"
+        return True, "तैयार"
+
+    def open_trade_sim(self, side, strike, expiry, entry_price, stop_price, target_price):
+        qty = LOT_SIZE
+        risk_per_unit = entry_price - stop_price
+        est_risk = risk_per_unit * qty
+        if est_risk > RISK_PER_TRADE or est_risk > CAPITAL:
+            return False, f"जोखिम ₹{est_risk:.0f} > ₹{RISK_PER_TRADE:.0f}—ट्रेड छोड़ा"
+        self.open_trade = {
+            "Date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "Side": side, "Strike": strike, "Expiry": expiry,
+            "Entry": entry_price, "Stop": stop_price, "Target": target_price,
+            "Qty": qty, "Current": entry_price,
+            "PnL": 0.0, "Status": "OPEN", "1R_done": False, "Strategy": "VWAP Pullback"
+        }
+        self.trades_today += 1
+        return True, "पेपर ट्रेड खुला"
+
+    def update_price(self, new_price):
+        t = self.open_trade
+        if not t: return
+        t["Current"] = new_price
+        t["PnL"] = (new_price - t["Entry"]) * t["Qty"]
+        risk = t["Entry"] - t["Stop"]
+        if not t["1R_done"] and new_price >= t["Entry"] + risk:
+            t["Stop"] = t["Entry"]
+            t["1R_done"] = True
+        if new_price > t["Entry"]:
+            t["Stop"] = max(t["Stop"], new_price - risk)
+        if new_price <= t["Stop"]:
+            t["Status"] = "CLOSED (SL)"
+            self._close(t)
+        elif new_price >= t["Target"]:
+            t["Status"] = "CLOSED (TARGET)"
+            self._close(t)
+
+    def _close(self, t):
+        self.trades.append(t)
+        self.daily_pnl += t["PnL"]
+        if t["PnL"] < 0: self.consecutive_losses += 1
+        else: self.consecutive_losses = 0
         if self.daily_pnl <= -DAILY_LOSS_LIMIT or self.consecutive_losses >= MAX_CONSECUTIVE_LOSSES:
             self.hard_stopped = True
         self.open_trade = None
@@ -134,6 +203,11 @@ def adx(df, p=14):
     ndi = 100 * pd.Series(ndm, index=df.index).rolling(p).mean() / atr
     dx = 100 * (pdi-ndi).abs() / (pdi+ndi).replace(0, np.nan)
     return dx.rolling(p).mean()
+
+def atr(df, p=14):
+    h, l, c = df["high"], df["low"], df["close"]
+    tr = pd.concat([h-l, (h-c.shift()).abs(), (l-c.shift()).abs()], axis=1).max(axis=1)
+    return tr.rolling(p).mean()
 
 # ==================== कैश ====================
 def cache_get(key):
@@ -307,19 +381,184 @@ def ema_engine_scan(runner):
 
     return "SCANNING", None, "कोई मान्य सिग्नल नहीं"
 
+# ==================== VWAP Pullback स्कैन (चरण 1) ====================
+def vwap_pullback_scan(runner):
+    now_t = datetime.now().time()
+    if now_t < ENTRY_START: return "WAITING FOR MARKET", None, "9:30 AM से पहले"
+    if now_t > SQUARE_OFF:
+        if runner.open_trade:
+            runner.update_price(runner.open_trade["Current"])
+            runner.open_trade["Status"] = "CLOSED (TIME)"
+            runner._close(runner.open_trade)
+        return "STOPPED", None, "3:15 PM स्क्वेयर-ऑफ़"
+    if now_t > ENTRY_END and not runner.open_trade:
+        return "STOPPED", None, "2:45 PM के बाद नई एंट्री नहीं"
+
+    obj, auth_token, api_key = angel_session()
+    df5_spot = get_candles(obj, "NSE", "99926000", "FIVE_MINUTE")
+    pytime.sleep(1)
+    df15_spot = get_candles(obj, "NSE", "99926000", "FIFTEEN_MINUTE")
+    pytime.sleep(1)
+    fut = nearest_futures_token()
+    if df5_spot is None or df15_spot is None or fut is None:
+        return "ERROR", None, "5m/15m कैंडल या Futures अनुबंध उपलब्ध नहीं"
+    dff = get_candles(obj, "NFO", fut["token"], "FIVE_MINUTE")
+    pytime.sleep(1)
+    if dff is None: return "ERROR", None, "Futures 5m कैंडल उपलब्ध नहीं"
+
+    # केवल आज का डेटा (VWAP रीसेट हेतु)
+    today_str = date.today().strftime("%Y-%m-%d")
+    dff["time"] = dff["time"].astype(str)
+    dff_today = dff[dff["time"].str.startswith(today_str)].copy()
+    if len(dff_today) < 10:
+        return "INITIALIZING", None, "आज का Futures डेटा अपर्याप्त"
+
+    dff_today["tp"] = (dff_today["high"] + dff_today["low"] + dff_today["close"]) / 3
+    dff_today["vwap"] = (dff_today["tp"] * dff_today["volume"]).cumsum() / dff_today["volume"].cumsum().replace(0, np.nan)
+    dff_today["atr"] = atr(dff_today, ATR_PERIOD)
+    dff_today["ema9"] = ema(dff_today["close"], FAST_EMA)
+    dff_today["ema21"] = ema(dff_today["close"], SLOW_EMA)
+    dff_today["rsi"] = rsi(dff_today["close"], RSI_PERIOD)
+    dff_today["adx"] = adx(dff_today, ADX_PERIOD)
+
+    df15_spot = df15_spot.copy()
+    df15_spot["ema9"] = ema(df15_spot["close"], FAST_EMA)
+    df15_spot["ema21"] = ema(df15_spot["close"], SLOW_EMA)
+    df5_spot = df5_spot.copy()
+    df5_spot["ema9"] = ema(df5_spot["close"], FAST_EMA)
+    df5_spot["ema21"] = ema(df5_spot["close"], SLOW_EMA)
+
+    c5 = df5_spot.iloc[:-1]; c15 = df15_spot.iloc[:-1]
+    if len(c5) < 5 or len(c15) < 2:
+        return "INITIALIZING", None, "Spot इतिहास अपर्याप्त"
+    last_spot, t15_spot = c5.iloc[-1], c15.iloc[-1]
+
+    dff_c = dff_today.iloc[:-1].copy()  # केवल पूर्ण कैंडल
+    if len(dff_c) < 20:
+        return "INITIALIZING", None, "Futures इतिहास अपर्याप्त"
+    last = dff_c.iloc[-1]
+    vwap_now = dff_c["vwap"].iloc[-1]
+    atr_now = dff_c["atr"].iloc[-1]
+    if pd.isna(vwap_now) or pd.isna(atr_now) or atr_now <= 0:
+        return "SCANNING", None, "VWAP/ATR अपर्याप्त"
+
+    # VWAP स्लोप (पिछले 5 कैंडल)
+    vwap_5_ago = dff_c["vwap"].iloc[-6] if len(dff_c) >= 6 else vwap_now
+    vwap_slope = vwap_now - vwap_5_ago
+
+    # वॉल्यूम औसत (पिछले 20 कैंडल, ट्रिगर छोड़कर)
+    vol_avg20 = dff_c["volume"].iloc[-21:-1].mean()
+    vol_ok = last["volume"] > vol_avg20
+
+    # ट्रेंड: 15m Spot EMA
+    trend_bull = t15_spot["ema9"] > t15_spot["ema21"]
+    trend_bear = t15_spot["ema9"] < t15_spot["ema21"]
+    # 5m Spot EMA
+    ema5_bull = last_spot["ema9"] > last_spot["ema21"]
+    ema5_bear = last_spot["ema9"] < last_spot["ema21"]
+
+    fut_price = last["close"]
+
+    # पुलबैक ज़ोन: ±0.25 ATR
+    pullback_zone = 0.25 * atr_now
+    recent3 = dff_c.iloc[-4:-1]  # पिछले 3 कैंडल (ट्रिगर छोड़कर)
+
+    def near_vwap_bull(candle):
+        return (candle["low"] - vwap_now) <= pullback_zone and (candle["low"] - vwap_now) >= -pullback_zone * 2
+
+    def near_vwap_bear(candle):
+        return (vwap_now - candle["high"]) <= pullback_zone and (vwap_now - candle["high"]) >= -pullback_zone * 2
+
+    # रिजेक्शन कैंडल पहचान (पिन बार: विक/बॉडी ≥ 1.5)
+    def is_bullish_rejection(candle):
+        body = abs(candle["close"] - candle["open"])
+        if body == 0: body = 0.01
+        lower_wick = min(candle["open"], candle["close"]) - candle["low"]
+        return lower_wick / body >= 1.5 and candle["close"] >= candle["open"]
+
+    def is_bearish_rejection(candle):
+        body = abs(candle["close"] - candle["open"])
+        if body == 0: body = 0.01
+        upper_wick = candle["high"] - max(candle["open"], candle["close"])
+        return upper_wick / body >= 1.5 and candle["close"] <= candle["open"]
+
+    # तेजी की शर्तें
+    bull_pullback = any(near_vwap_bull(c) for _, c in recent3.iterrows())
+    bull_rejection = any(is_bullish_rejection(c) for _, c in recent3.iterrows())
+    trigger_bull = (last["close"] > last["open"]) and (last["close"] > dff_c.iloc[-2]["high"])
+
+    # मंदी की शर्तें
+    bear_pullback = any(near_vwap_bear(c) for _, c in recent3.iterrows())
+    bear_rejection = any(is_bearish_rejection(c) for _, c in recent3.iterrows())
+    trigger_bear = (last["close"] < last["open"]) and (last["close"] < dff_c.iloc[-2]["low"])
+
+    expiry_str = nearest_weekly_expiry()
+    greeks = get_greeks(auth_token, api_key, expiry_str)
+    g_data = greeks.get("data", []) if greeks.get("status") else []
+
+    def find_delta_ok(side):
+        for g in g_data:
+            d = float(g.get("delta", 0) or 0)
+            if side == "CE" and DELTA_LOW <= d <= DELTA_HIGH: return g
+            if side == "PE" and -DELTA_HIGH <= d <= -DELTA_LOW: return g
+        return None
+
+    # खुला ट्रेड अपडेट
+    if runner.open_trade:
+        g_cur = find_delta_ok(runner.open_trade["Side"])
+        if g_cur:
+            est_premium = float(g_cur.get("ltp", 0) or 0)
+            if est_premium > 0: runner.update_price(est_premium)
+        if runner.open_trade and runner.open_trade["Status"] == "OPEN":
+            return "TRADE ACTIVE", None, f"खुला: {runner.open_trade['Side']} {runner.open_trade['Strike']} @ {runner.open_trade['Entry']}"
+        return "TRADE COMPLETED", None, "पोजीशन बंद"
+
+    ok, msg = runner.can_open()
+    if not ok: return "RISK LIMIT REACHED", None, msg
+
+    # तेजी एंट्री
+    if (trend_bull and ema5_bull and fut_price > vwap_now and vwap_slope > 0
+        and bull_pullback and bull_rejection and trigger_bull
+        and 50 <= last["rsi"] <= 70 and last["adx"] > 20 and vol_ok):
+        g = find_delta_ok("CE")
+        if g:
+            entry = float(g.get("ltp", 0) or 0)
+            if entry > 0:
+                stop = entry * 0.70
+                target = entry * 1.60
+                ok2, msg2 = runner.open_trade_sim("CE", g.get("strikePrice", "N/A"), expiry_str, entry, stop, target)
+                return ("SIGNAL DETECTED" if ok2 else "RISK LIMIT REACHED"), {"side":"CE","spot":fut_price,"delta":g.get("delta"),"expiry":expiry_str,"entry":entry,"stop":stop,"target":target,"vwap":vwap_now}, msg2
+        return "SCANNING", None, "तेजी पुलबैक सिग्नल, पर Delta फ़िल्टर में विकल्प नहीं"
+
+    # मंदी एंट्री
+    if (trend_bear and ema5_bear and fut_price < vwap_now and vwap_slope < 0
+        and bear_pullback and bear_rejection and trigger_bear
+        and 30 <= last["rsi"] <= 50 and last["adx"] > 20 and vol_ok):
+        g = find_delta_ok("PE")
+        if g:
+            entry = float(g.get("ltp", 0) or 0)
+            if entry > 0:
+                stop = entry * 0.70
+                target = entry * 1.60
+                ok2, msg2 = runner.open_trade_sim("PE", g.get("strikePrice", "N/A"), expiry_str, entry, stop, target)
+                return ("SIGNAL DETECTED" if ok2 else "RISK LIMIT REACHED"), {"side":"PE","spot":fut_price,"delta":g.get("delta"),"expiry":expiry_str,"entry":entry,"stop":stop,"target":target,"vwap":vwap_now}, msg2
+        return "SCANNING", None, "मंदी पुलबैक सिग्नल, पर Delta फ़िल्टर में विकल्प नहीं"
+
+    return "SCANNING", None, "कोई मान्य VWAP पुलबैक सिग्नल नहीं"
+
 # ==================== रजिस्ट्री ====================
 STRATEGY_ORDER = ["EMA Crossover","VWAP Pullback","Range Breakout","Iron Condor","Bull Put Spread","Calendar Spread","Moving Average"]
 STRATEGY_RULES = {name: None for name in STRATEGY_ORDER}
 STRATEGY_RULES["EMA Crossover"] = {"configured": True}
+STRATEGY_RULES["VWAP Pullback"] = {"configured": True}
 def strategy_missing_requirements(name):
     return None if STRATEGY_RULES.get(name) else "नियम/सेटिंग्स अपरिभाषित (Not Configured)"
 
-# ==================== GitHub trades.json पढ़ें ====================
+# ==================== GitHub trades.json ====================
 def load_github_trades():
     try:
         r = requests.get(TRADES_JSON_URL, timeout=15)
-        if r.status_code == 200:
-            return r.json()
+        if r.status_code == 200: return r.json()
         return None
     except Exception:
         return None
@@ -336,6 +575,7 @@ st.markdown("### 🍀 Lucky's | Trading Dashboard")
 
 if "active_view" not in st.session_state: st.session_state.active_view = "strategy"
 if "ema_runner" not in st.session_state: st.session_state.ema_runner = EmaPaperRunner()
+if "vwap_runner" not in st.session_state: st.session_state.vwap_runner = VwapPaperRunner()
 if "cache" not in st.session_state: st.session_state.cache = {}
 col_main, col_oi = st.columns([3,1])
 with col_oi:
@@ -392,6 +632,7 @@ if st.session_state.active_view == "strategy":
                         st.session_state.runners[selected] = "Ready"; st.info(f"{selected} तैयार है, लेकिन Master Off है—नई एंट्री नहीं होगी।")
         st.caption("Example strategies")
 
+        # EMA Crossover स्कैन
         if st.session_state.toggles["EMA Crossover"] and st.session_state.master_on:
             if st.button("📡 EMA स्कैन करें", use_container_width=True):
                 with st.spinner("SmartAPI से डेटा और संकेतक जाँच रहे हैं..."):
@@ -416,6 +657,31 @@ if st.session_state.active_view == "strategy":
             else:
                 st.info("अभी कोई EMA पेपर ट्रेड नहीं।")
 
+        # VWAP Pullback स्कैन
+        if st.session_state.toggles["VWAP Pullback"] and st.session_state.master_on:
+            if st.button("📡 VWAP स्कैन करें", use_container_width=True):
+                with st.spinner("SmartAPI से VWAP पुलबैक डेटा जाँच रहे हैं..."):
+                    try:
+                        runner = st.session_state.vwap_runner
+                        status, sig, reason = vwap_pullback_scan(runner)
+                        st.info(f"स्टेटस: **{status}** — {reason}")
+                        if sig:
+                            st.success(f"सिग्नल: {sig['side']} | Futures {sig['spot']:.2f} | VWAP {sig['vwap']:.2f} | Delta {sig['delta']} | Expiry {sig['expiry']} | Entry {sig['entry']} | Stop {sig['stop']:.2f} | Target {sig['target']:.2f}")
+                    except Exception as e:
+                        if "Access denied" in str(e):
+                            st.warning("SmartAPI दर सीमा पार। 5-10 मिनट रुककर स्कैन करें।")
+                        else:
+                            st.error(f"VWAP स्कैन विफल: {e}")
+
+            vrunner = st.session_state.vwap_runner
+            st.markdown("#### 📝 VWAP पेपर ट्रेड रिकॉर्ड")
+            v_trades = vrunner.trades + ([vrunner.open_trade] if vrunner.open_trade else [])
+            if v_trades:
+                st.dataframe(pd.DataFrame(v_trades), use_container_width=True)
+                st.info(f"दैनिक PnL: ₹{vrunner.daily_pnl:.2f} | आज के ट्रेड: {vrunner.trades_today}/{MAX_TRADES_PER_DAY} | लगातार हानि: {vrunner.consecutive_losses}")
+            else:
+                st.info("अभी कोई VWAP पेपर ट्रेड नहीं।")
+
     # ==================== GitHub Actions ट्रेड्स और स्कैन लॉग ====================
     st.divider()
     st.subheader("📊 GitHub Actions ऑटो-स्कैन ट्रेड्स (trades.json)")
@@ -430,7 +696,6 @@ if st.session_state.active_view == "strategy":
         else:
             st.info("आज कोई पूरा हुआ ट्रेड नहीं।")
 
-        # स्कैन लॉग दिखाएं
         scan_log = gh_data.get("scan_log", [])
         st.markdown("#### 🔄 स्कैन इतिहास (कितनी बार और कब चला)")
         if scan_log:
