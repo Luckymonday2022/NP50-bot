@@ -101,8 +101,11 @@ def get_greeks(auth_token, api_key, expiry_str):
         "X-ClientLocalIP": "127.0.0.1", "X-ClientPublicIP": "127.0.0.1",
         "X-MACAddress": "00:00:00:00:00:00", "X-PrivateKey": api_key,
     }
-    r = requests.post(url, json={"name": "NIFTY", "expirydate": expiry_str}, headers=headers, timeout=30)
-    return r.json()
+    try:
+        r = requests.post(url, json={"name": "NIFTY", "expirydate": expiry_str}, headers=headers, timeout=30)
+        return r.json()
+    except Exception:
+        return {"status": False, "data": []}
 
 def nearest_weekly_expiry():
     today = datetime.now()
@@ -132,6 +135,10 @@ def main():
     now_t = datetime.now().time()
     data = load_trades()
 
+    # trades.json हमेशा बनी रहे (चाहे कोई ट्रेड हो या नहीं)
+    if not os.path.exists(TRADES_FILE):
+        save_trades(data)
+
     # 3:15 PM के बाद सब बंद
     if now_t > SQUARE_OFF:
         if data.get("open"):
@@ -139,7 +146,7 @@ def main():
             data["open"]["PnL"] = data["open"].get("PnL", 0.0)
             data["trades"].append(data["open"])
             data["open"] = None
-            save_trades(data)
+        save_trades(data)
         print("सत्र समाप्त (3:15 PM के बाद)।")
         return
 
