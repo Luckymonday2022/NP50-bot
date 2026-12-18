@@ -4,7 +4,7 @@ from nse import NSE
 from SmartApi import SmartConnect
 import pyotp
 import pandas as pd
-import math, requests
+import math, requests, time as pytime
 import numpy as np
 from scipy.stats import norm
 
@@ -23,6 +23,7 @@ ENTRY_START, ENTRY_END, SQUARE_OFF = time(9,30), time(14,45), time(15,15)
 DELTA_LOW, DELTA_HIGH = 0.45, 0.65
 MAX_SPREAD_PCT = 0.01
 LIVE_TRADING_ENABLED = False
+CACHE_TTL = 120  # सेकंड में कैश की अवधि
 
 # ==================== सर्किट ब्रेकर (OI बॉट) ====================
 class TradeCircuitBreaker:
@@ -132,6 +133,20 @@ def adx(df, p=14):
     dx = 100 * (pdi-ndi).abs() / (pdi+ndi).replace(0, np.nan)
     return dx.rolling(p).mean()
 
+# ==================== कैश सहायक ====================
+def cache_get(key):
+    if "cache" not in st.session_state:
+        st.session_state.cache = {}
+    item = st.session_state.cache.get(key)
+    if item and (pytime.time() - item["ts"] < CACHE_TTL):
+        return item["data"]
+    return None
+
+def cache_set(key, data):
+    if "cache" not in st.session_state:
+        st.session_state.cache = {}
+    st.session_state.cache[key] = {"ts": pytime.time(), "data": data}
+
 # ==================== SmartAPI सत्र ====================
 def angel_session():
     api_key = st.secrets["ANGEL_API_KEY"].strip()
@@ -146,6 +161,10 @@ def angel_session():
     return obj, data["data"]["jwtToken"], api_key
 
 def get_candles(obj, exchange, token, interval, days=3):
+    cache_key = f"candles_{exchange}_{token}_{interval}"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return cached
     to_date = datetime.now(); from_date = to_date - timedelta(days=days)
     r = obj.getCandleData({
         "exchange": exchange, "symboltoken": token, "interval": interval,
@@ -156,9 +175,14 @@ def get_candles(obj, exchange, token, interval, days=3):
     df = pd.DataFrame(r["data"], columns=["time","open","high","low","close","volume"])
     df["close"] = df["close"].astype(float); df["high"] = df["high"].astype(float)
     df["low"] = df["low"].astype(float); df["volume"] = df["volume"].astype(float)
+    cache_set(cache_key, df)
     return df
 
 def nearest_futures_token():
+    cache_key = "futures_token"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return cached
     url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
     scrip = requests.get(url, timeout=30).json()
     today = datetime.now(); cands = []
@@ -169,9 +193,16 @@ def nearest_futures_token():
                 if exp >= today: cands.append((exp, s))
             except Exception: pass
     cands.sort(key=lambda x: x[0])
-    return cands[0][1] if cands else None
+    fut = cands[0][1] if cands else None
+    if fut:
+        cache_set(cache_key, fut)
+    return fut
 
 def get_greeks(auth_token, api_key, expiry_str):
+    cache_key = f"greeks_{expiry_str}"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return cached
     url = "https://apiconnect.angelone.in/rest/secure/angelbroking/marketData/v1/optionGreek"
     token = auth_token.replace("Bearer ", "").strip()
     headers = {
@@ -181,7 +212,9 @@ def get_greeks(auth_token, api_key, expiry_str):
         "X-MACAddress": "00:00:00:00:00:00", "X-PrivateKey": api_key,
     }
     r = requests.post(url, json={"name": "NIFTY", "expirydate": expiry_str}, headers=headers, timeout=30)
-    return r.json()
+    data = r.json()
+    cache_set(cache_key, data)
+    return data
 
 def nearest_weekly_expiry():
     today = datetime.now()
@@ -204,11 +237,14 @@ def ema_engine_scan(runner):
 
     obj, auth_token, api_key = angel_session()
     df5 = get_candles(obj, "NSE", "99926000", "FIVE_MINUTE")
+    pytime.sleep(1)
     df15 = get_candles(obj, "NSE", "99926000", "FIFTEEN_MINUTE")
+    pytime.sleep(1)
     fut = nearest_futures_token()
     if df5 is None or df15 is None or fut is None:
         return "ERROR", None, "5m/15m कैंडल या Futures अनुबंध उपलब्ध नहीं"
     dff = get_candles(obj, "NFO", fut["token"], "FIVE_MINUTE")
+    pytime.sleep(1)
     if dff is None: return "ERROR", None, "Futures 5m कैंडल उपलब्ध नहीं"
 
     df5 = df5.copy(); df5["ema9"] = ema(df5["close"], FAST_EMA); df5["ema21"] = ema(df5["close"], SLOW_EMA)
@@ -301,6 +337,7 @@ st.markdown("### 🍀 Lucky's | Trading Dashboard")
 
 if "active_view" not in st.session_state: st.session_state.active_view = "strategy"
 if "ema_runner" not in st.session_state: st.session_state.ema_runner = EmaPaperRunner()
+if "cache" not in st.session_state: st.session_state.cache = {}
 col_main, col_oi = st.columns([3,1])
 with col_oi:
     if st.button("🔍 Open OI + Delta Paper Bot", use_container_width=True):
@@ -366,7 +403,10 @@ if st.session_state.active_view == "strategy":
                         if sig:
                             st.success(f"सिग्नल: {sig['side']} | Spot {sig['spot']:.2f} | Delta {sig['delta']} | Expiry {sig['expiry']} | Entry {sig['entry']} | Stop {sig['stop']:.2f} | Target {sig['target']:.2f}")
                     except Exception as e:
-                        st.error(f"स्कैन विफल: {e}")
+                        if "Access denied" in str(e):
+                            st.warning("SmartAPI दर सीमा (रेट लिमिट) पार हो गई। 5-10 मिनट रुककर फिर स्कैन करें।")
+                        else:
+                            st.error(f"स्कैन विफल: {e}")
 
             runner = st.session_state.ema_runner
             st.markdown("#### 📝 EMA पेपर ट्रेड रिकॉर्ड")
