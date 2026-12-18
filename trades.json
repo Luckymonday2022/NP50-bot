@@ -4,5 +4,8 @@
   "open": null,
   "daily_pnl": 0.0,
   "trades_today": 0,
-  "consecutive_losses": 0
+  "consecutive_losses": 0,
+  "scan_log": [
+    "2026-12-18 15:03:27"
+  ]
 }
