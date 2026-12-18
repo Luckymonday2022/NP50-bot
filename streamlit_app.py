@@ -23,7 +23,9 @@ ENTRY_START, ENTRY_END, SQUARE_OFF = time(9,30), time(14,45), time(15,15)
 DELTA_LOW, DELTA_HIGH = 0.45, 0.65
 MAX_SPREAD_PCT = 0.01
 LIVE_TRADING_ENABLED = False
-CACHE_TTL = 120  # सेकंड में कैश की अवधि
+CACHE_TTL = 120
+
+TRADES_JSON_URL = "https://raw.githubusercontent.com/luckymonday2022/NP50-bot/main/trades.json"
 
 # ==================== सर्किट ब्रेकर (OI बॉट) ====================
 class TradeCircuitBreaker:
@@ -44,7 +46,7 @@ class TradeCircuitBreaker:
         return not (self.hard_stopped or self.trade_count >= self.MAX_TRADES_PER_DAY)
     def record_trade(self): self.trade_count += 1
 
-# ==================== EMA पेपर ट्रेड रनर ====================
+# ==================== EMA पेपर ट्रेड रनर (मैन्युअल स्कैन के लिए) ====================
 class EmaPaperRunner:
     def __init__(self):
         self.current_date = date.today()
@@ -133,21 +135,17 @@ def adx(df, p=14):
     dx = 100 * (pdi-ndi).abs() / (pdi+ndi).replace(0, np.nan)
     return dx.rolling(p).mean()
 
-# ==================== कैश सहायक ====================
+# ==================== कैश ====================
 def cache_get(key):
-    if "cache" not in st.session_state:
-        st.session_state.cache = {}
+    if "cache" not in st.session_state: st.session_state.cache = {}
     item = st.session_state.cache.get(key)
-    if item and (pytime.time() - item["ts"] < CACHE_TTL):
-        return item["data"]
+    if item and (pytime.time() - item["ts"] < CACHE_TTL): return item["data"]
     return None
-
 def cache_set(key, data):
-    if "cache" not in st.session_state:
-        st.session_state.cache = {}
+    if "cache" not in st.session_state: st.session_state.cache = {}
     st.session_state.cache[key] = {"ts": pytime.time(), "data": data}
 
-# ==================== SmartAPI सत्र ====================
+# ==================== SmartAPI ====================
 def angel_session():
     api_key = st.secrets["ANGEL_API_KEY"].strip()
     client_code = st.secrets["ANGEL_CLIENT_CODE"].strip()
@@ -163,8 +161,7 @@ def angel_session():
 def get_candles(obj, exchange, token, interval, days=3):
     cache_key = f"candles_{exchange}_{token}_{interval}"
     cached = cache_get(cache_key)
-    if cached is not None:
-        return cached
+    if cached is not None: return cached
     to_date = datetime.now(); from_date = to_date - timedelta(days=days)
     r = obj.getCandleData({
         "exchange": exchange, "symboltoken": token, "interval": interval,
@@ -181,8 +178,7 @@ def get_candles(obj, exchange, token, interval, days=3):
 def nearest_futures_token():
     cache_key = "futures_token"
     cached = cache_get(cache_key)
-    if cached is not None:
-        return cached
+    if cached is not None: return cached
     url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
     scrip = requests.get(url, timeout=30).json()
     today = datetime.now(); cands = []
@@ -194,15 +190,13 @@ def nearest_futures_token():
             except Exception: pass
     cands.sort(key=lambda x: x[0])
     fut = cands[0][1] if cands else None
-    if fut:
-        cache_set(cache_key, fut)
+    if fut: cache_set(cache_key, fut)
     return fut
 
 def get_greeks(auth_token, api_key, expiry_str):
     cache_key = f"greeks_{expiry_str}"
     cached = cache_get(cache_key)
-    if cached is not None:
-        return cached
+    if cached is not None: return cached
     url = "https://apiconnect.angelone.in/rest/secure/angelbroking/marketData/v1/optionGreek"
     token = auth_token.replace("Bearer ", "").strip()
     headers = {
@@ -222,7 +216,7 @@ def nearest_weekly_expiry():
     if days_ahead == 0: days_ahead = 7
     return (today + timedelta(days=days_ahead)).strftime("%d%b%Y").upper()
 
-# ==================== EMA इंजन स्कैन ====================
+# ==================== EMA स्कैन ====================
 def ema_engine_scan(runner):
     now_t = datetime.now().time()
     if now_t < ENTRY_START: return "WAITING FOR MARKET", None, "9:30 AM से पहले"
@@ -273,18 +267,15 @@ def ema_engine_scan(runner):
     def find_delta_ok(side):
         for g in g_data:
             d = float(g.get("delta", 0) or 0)
-            if side == "CE" and DELTA_LOW <= d <= DELTA_HIGH:
-                return g
-            if side == "PE" and -DELTA_HIGH <= d <= -DELTA_LOW:
-                return g
+            if side == "CE" and DELTA_LOW <= d <= DELTA_HIGH: return g
+            if side == "PE" and -DELTA_HIGH <= d <= -DELTA_LOW: return g
         return None
 
     if runner.open_trade:
         g_cur = find_delta_ok(runner.open_trade["Side"])
         if g_cur:
             est_premium = float(g_cur.get("ltp", 0) or 0)
-            if est_premium > 0:
-                runner.update_price(est_premium)
+            if est_premium > 0: runner.update_price(est_premium)
         if runner.open_trade and runner.open_trade["Status"] == "OPEN":
             return "TRADE ACTIVE", None, f"खुला: {runner.open_trade['Side']} {runner.open_trade['Strike']} @ {runner.open_trade['Entry']}"
         return "TRADE COMPLETED", None, "पोजीशन बंद"
@@ -298,8 +289,7 @@ def ema_engine_scan(runner):
         if g:
             entry = float(g.get("ltp", 0) or 0)
             if entry > 0:
-                stop = entry * 0.70
-                target = entry * 1.60
+                stop = entry * 0.70; target = entry * 1.60
                 ok2, msg2 = runner.open_trade_sim("CE", g.get("strikePrice", "N/A"), expiry_str, entry, stop, target)
                 return ("SIGNAL DETECTED" if ok2 else "RISK LIMIT REACHED"), {"side":"CE","spot":last["close"],"delta":g.get("delta"),"expiry":expiry_str,"entry":entry,"stop":stop,"target":target}, msg2
         return "SCANNING", None, "तेजी सिग्नल, पर Delta फ़िल्टर में विकल्प नहीं"
@@ -310,8 +300,7 @@ def ema_engine_scan(runner):
         if g:
             entry = float(g.get("ltp", 0) or 0)
             if entry > 0:
-                stop = entry * 0.70
-                target = entry * 1.60
+                stop = entry * 0.70; target = entry * 1.60
                 ok2, msg2 = runner.open_trade_sim("PE", g.get("strikePrice", "N/A"), expiry_str, entry, stop, target)
                 return ("SIGNAL DETECTED" if ok2 else "RISK LIMIT REACHED"), {"side":"PE","spot":last["close"],"delta":g.get("delta"),"expiry":expiry_str,"entry":entry,"stop":stop,"target":target}, msg2
         return "SCANNING", None, "मंदी सिग्नल, पर Delta फ़िल्टर में विकल्प नहीं"
@@ -324,6 +313,16 @@ STRATEGY_RULES = {name: None for name in STRATEGY_ORDER}
 STRATEGY_RULES["EMA Crossover"] = {"configured": True}
 def strategy_missing_requirements(name):
     return None if STRATEGY_RULES.get(name) else "नियम/सेटिंग्स अपरिभाषित (Not Configured)"
+
+# ==================== GitHub trades.json पढ़ें ====================
+def load_github_trades():
+    try:
+        r = requests.get(TRADES_JSON_URL, timeout=15)
+        if r.status_code == 200:
+            return r.json()
+        return None
+    except Exception:
+        return None
 
 # ==================== UI ====================
 st.set_page_config(page_title="Lucky's Trading Dashboard", page_icon="📈", layout="wide")
@@ -404,7 +403,7 @@ if st.session_state.active_view == "strategy":
                             st.success(f"सिग्नल: {sig['side']} | Spot {sig['spot']:.2f} | Delta {sig['delta']} | Expiry {sig['expiry']} | Entry {sig['entry']} | Stop {sig['stop']:.2f} | Target {sig['target']:.2f}")
                     except Exception as e:
                         if "Access denied" in str(e):
-                            st.warning("SmartAPI दर सीमा (रेट लिमिट) पार हो गई। 5-10 मिनट रुककर फिर स्कैन करें।")
+                            st.warning("SmartAPI दर सीमा पार। 5-10 मिनट रुककर स्कैन करें।")
                         else:
                             st.error(f"स्कैन विफल: {e}")
 
@@ -416,6 +415,22 @@ if st.session_state.active_view == "strategy":
                 st.info(f"दैनिक PnL: ₹{runner.daily_pnl:.2f} | आज के ट्रेड: {runner.trades_today}/{MAX_TRADES_PER_DAY} | लगातार हानि: {runner.consecutive_losses}")
             else:
                 st.info("अभी कोई EMA पेपर ट्रेड नहीं।")
+
+    # ==================== GitHub Actions ट्रेड्स (दाईं ओर नीचे) ====================
+    st.divider()
+    st.subheader("📊 GitHub Actions ऑटो-स्कैन ट्रेड्स (trades.json)")
+    gh_data = load_github_trades()
+    if gh_data:
+        st.info(f"तारीख: {gh_data.get('date')} | आज के ट्रेड: {gh_data.get('trades_today')} | दैनिक PnL: ₹{gh_data.get('daily_pnl', 0):.2f} | लगातार हानि: {gh_data.get('consecutive_losses')}")
+        if gh_data.get("open"):
+            st.success("खुला ट्रेड:")
+            st.json(gh_data["open"])
+        if gh_data.get("trades"):
+            st.dataframe(pd.DataFrame(gh_data["trades"]), use_container_width=True)
+        else:
+            st.info("आज कोई पूरा हुआ ट्रेड नहीं।")
+    else:
+        st.warning("trades.json नहीं मिली या पढ़ी नहीं जा सकी।")
 
 elif st.session_state.active_view == "oi_bot":
     st.subheader("📈 OI + Delta + सर्किट ब्रेकर पेपर बॉट")
